@@ -310,6 +310,50 @@ def has_indexed_vectors(user_id: int) -> bool:
         return bool(chunks) and vectors.size > 0
 
 
+def get_overview_chunks(
+    user_id: int,
+    doc_id: int | None = None,
+    max_chunks: int = 4,
+) -> list[dict[str, Any]]:
+    """Return evenly spaced chunks across a document for broad explain/summary prompts."""
+    lock = _get_user_lock(user_id)
+    with lock:
+        chunks, _vectors = _load_index_unlocked(user_id)
+        if not chunks:
+            return []
+        if doc_id is not None:
+            pool = [c for c in chunks if c.get("doc_id") == doc_id]
+            if not pool:
+                pool = list(chunks)
+        else:
+            pool = list(chunks)
+
+    if len(pool) <= max_chunks:
+        selected = pool
+    else:
+        # Evenly sample across start -> middle -> end of the document
+        step = (len(pool) - 1) / (max_chunks - 1)
+        indices = sorted({round(i * step) for i in range(max_chunks)})
+        selected = [pool[i] for i in indices]
+
+    results: list[dict[str, Any]] = []
+    for chunk in selected:
+        raw_text = str(chunk.get("text", ""))
+        excerpt = re.sub(r"^\[Page \d+\]\s*", "", raw_text)
+        if len(excerpt) > 320:
+            excerpt = excerpt[:317].rstrip() + "..."
+        results.append(
+            {
+                "document_name": str(chunk.get("filename", "Unknown")),
+                "page": int(chunk.get("page", 1)),
+                "score": 1.0,
+                "excerpt": excerpt,
+                "full_text": raw_text,
+            }
+        )
+    return results
+
+
 def search_similar(
     user_id: int,
     query: str,

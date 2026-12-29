@@ -17,7 +17,12 @@ from app.config import settings
 from app.database import get_db
 from app.llm import LLMCallError, generate_answer
 from app.models import ChatSession, Document, LatencyLog, QueryLog, User, UserFeedback
-from app.rag import EmbeddingError, has_indexed_vectors, search_similar
+from app.rag import (
+    EmbeddingError,
+    get_overview_chunks,
+    has_indexed_vectors,
+    search_similar,
+)
 from app.schemas import (
     ChatRequest,
     ChatResponse,
@@ -96,21 +101,73 @@ def _mentions_documents(text: str) -> bool:
     return bool(_DOC_MENTION_RE.search(text))
 
 
-def _mentions_filename_token(text: str, filenames: list[str]) -> bool:
+def _extract_tokens(value: str) -> set[str]:
+    return {
+        t
+        for t in re.split(r"[^a-z0-9]+", value.lower())
+        if len(t) >= 4 and t not in _STOP_FILENAME_TOKENS
+    }
+
+
+def _match_doc_id_by_filename(text: str, user_docs: list[tuple[int, str]]) -> int | None:
+    """Return doc_id if the user's message explicitly mentions a specific uploaded file."""
     lower_text = text.lower()
-    for name in filenames:
-        stem = re.sub(r"\.[^.]+$", "", name).lower()
-        tokens = [t for t in re.split(r"[^a-z0-9]+", stem) if len(t) >= 4 and t not in _STOP_FILENAME_TOKENS]
-        if any(re.search(rf"\b{re.escape(tok)}\b", lower_text) for tok in tokens):
-            return True
-    return False
+    # 1. Exact filename or stem match (handles underscores, hyphens, spaces, parens)
+    for doc_id, name in user_docs:
+        lower_name = name.lower()
+        stem = re.sub(r"\.[^.]+$", "", lower_name).strip()
+        if lower_name in lower_text or (len(stem) >= 4 and stem in lower_text):
+            return doc_id
+
+    # 2. Alphanumeric token overlap (so 'project atlas' matches 'Project_Atlas.pdf')
+    query_tokens = set(re.split(r"[^a-z0-9]+", lower_text))
+    best_id: int | None = None
+    best_hits = 0
+    for doc_id, name in user_docs:
+        stem = re.sub(r"\.[^.]+$", "", name)
+        file_tokens = _extract_tokens(stem)
+        hits = len(file_tokens & query_tokens)
+        if hits > best_hits:
+            best_hits = hits
+            best_id = doc_id
+    return best_id
+
+
+def _mentions_filename_token(text: str, filenames: list[str]) -> bool:
+    return _match_doc_id_by_filename(text, [(i, name) for i, name in enumerate(filenames)]) is not None
 
 
 def _is_small_talk(text: str) -> bool:
     return bool(_SMALL_TALK_RE.match(text.strip()))
 
 
-def _needs_rag(query_text: str, reset_context: bool, filenames: list[str]) -> bool:
+_SUMMARY_OR_EXPLAIN_RE = re.compile(
+    r"^\s*("
+    r"(please\s+|can\s+you\s+)?(explain|describe|summarize|sum\s+up|review|analyze|break\s+down)"
+    r"(\s+(this|it|that|the\s+\w+|\w+\.(pdf|txt)))?"
+    r"(\s+(in\s+(short|brief|simple(\s+terms)?|detail|details)|briefly|simply|shortly|clearly))?|"
+    r"(please\s+|can\s+you\s+)?(give(\s+me)?|share|list|write|show)?(\s+a|\s+the)?\s*"
+    r"(overview|summary|short\s+summary|brief\s+summary|short\s+notes?|"
+    r"key\s+points|main\s+points|important\s+points|bullet\s+points|highlights|tldr|tl;dr|gist)|"
+    r"what\s+is\s+(this|it)(\s+about)?|"
+    r"tell\s+me\s+about\s+(this|it)|"
+    r"in\s+(short|brief)"
+    r")[.!? ]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_overview_query(text: str) -> bool:
+    return bool(_SUMMARY_OR_EXPLAIN_RE.search(text))
+
+
+def _needs_rag(
+    query_text: str,
+    reset_context: bool,
+    filenames: list[str],
+    has_prior_turns: bool = False,
+    last_turn_was_rag: bool = False,
+) -> bool:
     """Only invoke local Ollama embeddings/retrieval when the query clearly needs documents."""
     if _is_small_talk(query_text):
         return False
@@ -121,7 +178,13 @@ def _needs_rag(query_text: str, reset_context: bool, filenames: list[str]) -> bo
         return explicit_doc
     if explicit_doc:
         return True
-    return bool(_POSSESSIVE_DOC_HINT_RE.search(query_text))
+    if _POSSESSIVE_DOC_HINT_RE.search(query_text):
+        return True
+    # Standalone explain/summarize prompts (e.g. "explain in short" right after upload)
+    # should read the attached document when there is no unrelated prior topic to explain.
+    if _is_overview_query(query_text) and (not has_prior_turns or last_turn_was_rag):
+        return True
+    return False
 
 
 def _safe_parse_sources(sources_json: str) -> list[SourceItem]:
@@ -333,34 +396,65 @@ def chat(
         history = [(turn.user_query, turn.bot_response) for turn in reversed(recent_turns)]
 
     # Strict on-demand RAG gating: only run local Ollama embeddings when clearly necessary
+    user_docs: list[tuple[int, str]] = []
     filenames: list[str] = []
+    latest_doc_id: int | None = None
     has_vectors = False
     if payload.use_rag and not _is_small_talk(query_text):
         has_vectors = has_indexed_vectors(current_user.id)
         if has_vectors:
-            filenames = list(
-                db.scalars(select(Document.filename).where(Document.user_id == current_user.id)).all()
-            )
+            rows = db.execute(
+                select(Document.id, Document.filename)
+                .where(Document.user_id == current_user.id)
+                .order_by(Document.uploaded_at.desc(), Document.id.desc())
+            ).all()
+            if rows:
+                user_docs = [(r[0], r[1]) for r in rows]
+                latest_doc_id = user_docs[0][0]
+                filenames = [r[1] for r in user_docs]
+
+    has_prior_turns = len(recent_turns) > 0
+    last_turn_was_rag = bool(recent_turns and recent_turns[0].mode == "rag")
+    is_overview = _is_overview_query(query_text)
+    named_doc_id = _match_doc_id_by_filename(query_text, user_docs) if user_docs else None
+    target_doc_id = named_doc_id if named_doc_id is not None else latest_doc_id
 
     explicit_doc_ref = bool(filenames) and (
-        _mentions_documents(query_text) or _mentions_filename_token(query_text, filenames)
+        _mentions_documents(query_text) or named_doc_id is not None
     )
-    should_try_rag = has_vectors and _needs_rag(query_text, reset_context, filenames)
+    should_try_rag = has_vectors and _needs_rag(
+        query_text,
+        reset_context,
+        filenames,
+        has_prior_turns=has_prior_turns,
+        last_turn_was_rag=last_turn_was_rag,
+    )
 
     retrieval_ms = 0.0
     retrieved_sources: list[dict] = []
 
     if should_try_rag:
         t_ret = time.perf_counter()
-        try:
-            retrieved_sources = search_similar(current_user.id, query_text)
-        except EmbeddingError as exc:
-            retrieval_ms = (time.perf_counter() - t_ret) * 1000.0
-            total_ms = (time.perf_counter() - total_start) * 1000.0
-            _record_failed_latency(
-                db, current_user.id, retrieval_ms, 0.0, total_ms, exc.status_code, str(exc)
+        # For broad "explain in short" / "summarize" / "overview" queries, sample evenly
+        # across the target document (named file if specified, otherwise latest upload).
+        if is_overview and len(query_text.split()) <= 8:
+            retrieved_sources = get_overview_chunks(
+                current_user.id, doc_id=target_doc_id, max_chunks=4
             )
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        else:
+            try:
+                retrieved_sources = search_similar(current_user.id, query_text)
+            except EmbeddingError as exc:
+                retrieval_ms = (time.perf_counter() - t_ret) * 1000.0
+                total_ms = (time.perf_counter() - total_start) * 1000.0
+                _record_failed_latency(
+                    db, current_user.id, retrieval_ms, 0.0, total_ms, exc.status_code, str(exc)
+                )
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            if not retrieved_sources and is_overview:
+                retrieved_sources = get_overview_chunks(
+                    current_user.id, doc_id=target_doc_id, max_chunks=4
+                )
         retrieval_ms = round((time.perf_counter() - t_ret) * 1000.0, 2)
 
     # Stay in RAG mode only if relevant excerpts matched OR the user explicitly named a document
