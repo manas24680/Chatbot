@@ -4,6 +4,18 @@ A production-structured, 100% free, **fully local 5-layer RAG Chatbot** using Re
 
 ---
 
+## Screenshots
+
+| Sign In | Home Screen |
+| :---: | :---: |
+| ![Sign In](screenshots/login.png) | ![Home Screen](screenshots/home.png) |
+
+| Chat & RAG | Analytics & Logs |
+| :---: | :---: |
+| ![Chat and RAG](screenshots/chat.png) | ![Analytics and Logs](screenshots/logs.png) |
+
+---
+
 ## Architecture Diagram
 
 ```text
