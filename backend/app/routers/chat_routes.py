@@ -4,33 +4,46 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+import numpy as np
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth import enforce_chat_rate_limit, get_current_user
+from app.auth import chat_rate_limiter, enforce_chat_rate_limit, get_current_user
 from app.config import settings
 from app.database import get_db
-from app.llm import LLMCallError, generate_answer
+from app.llm import LLMCallError, generate_answer, generate_answer_stream
 from app.models import ChatSession, Document, LatencyLog, QueryLog, User, UserFeedback
 from app.rag import (
+    DocumentExtractionError,
     EmbeddingError,
+    _cosine_search_arrays,
+    chunk_pages,
+    embed_texts,
+    extract_pages,
     get_overview_chunks,
     has_indexed_vectors,
+    sample_overview_from_chunks,
     search_similar,
 )
 from app.schemas import (
     ChatRequest,
     ChatResponse,
     FeedbackOut,
+    GuestChatRequest,
+    GuestChatResponse,
     LatencyInfo,
     MessageOut,
     SessionCreateRequest,
     SessionOut,
+    SessionUpdateRequest,
     SourceItem,
 )
 
@@ -77,11 +90,33 @@ _SMALL_TALK_RE = re.compile(
 _DATETIME_QUERY_RE = re.compile(
     r"\b("
     r"current\s+(date|time|day|month|year)|"
-    r"what\s+(time|date|day|month|year)\s+(is\s+it|is\s+today)|"
+    r"what\s+(time|date|day|month|year)\s+(is\s+it|is\s+today|is\s+tomorrow|was\s+yesterday)|"
     r"what'?s\s+(the\s+)?(time|date|day)|"
-    r"today'?s\s+date|"
+    r"today'?s\s+date|date\s+today|today|tomorrow|yesterday|"
     r"date\s+and\s+time|time\s+and\s+date|"
-    r"time\s+right\s+now|date\s+today"
+    r"time\s+right\s+now|right\s+now|"
+    r"my\s+age|how\s+old|age\s+am\s+i"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PROFILE_QUERY_RE = re.compile(
+    r"\b("
+    r"my\s+(name|first\s+name|last\s+name|full\s+name|username|dob|date\s+of\s+birth|birth\s*date|"
+    r"birthday|birth\s+day|age|gender|sex|city|location|place|address|hometown|email|mail|"
+    r"phone|mobile|number|profile|details|info|information|personal\s+details|saved\s+details|"
+    r"favorite|favourite|height|weight|color|colour|hobby|hobbies|job|salary|college|school)|"
+    r"what(\s+is|'s)\s+my\s+[a-z]+|"
+    r"who\s+am\s+i|"
+    r"how\s+old\s+am\s+i|"
+    r"where\s+(do\s+i\s+live|am\s+i\s+from)|"
+    r"am\s+i\s+(a\s+)?(boy|girl|male|female|man|woman|guy|lady|single|married)|"
+    r"(how|why)\s+do\s+you\s+know\s+(i\s+am|i'?m|my\b|that\s+i\b)|"
+    r"do\s+you\s+know\s+(my\b|who\s+i\s+am|where\s+i\s+live|how\s+old\s+i\s+am|anything\s+about\s+me)|"
+    r"tell\s+me\s+(my\b|about\s+me|about\s+myself|what\s+you\s+know\s+about\s+me)|"
+    r"what\s+do\s+you\s+know\s+about\s+me|"
+    r"when\s+(is\s+my\s+birthday|was\s+i\s+born)|"
+    r"i\s+(like|love|have\s+a\s+crush\s+on)\s+a\s+(boy|girl|guy|man|woman)"
     r")\b",
     re.IGNORECASE,
 )
@@ -89,6 +124,55 @@ _DATETIME_QUERY_RE = re.compile(
 
 def _is_datetime_query(text: str) -> bool:
     return bool(_DATETIME_QUERY_RE.search(text))
+
+
+def _is_profile_query(text: str) -> bool:
+    return bool(_PROFILE_QUERY_RE.search(text))
+
+
+def _needs_profile_context(
+    query_text: str,
+    user: User | None,
+    history: list[tuple[str, str]] | None = None,
+) -> bool:
+    """Attach profile facts on direct profile questions, self-name mentions, or immediate follow-ups."""
+    if _is_profile_query(query_text):
+        return True
+    if user is not None:
+        lower = query_text.lower()
+        for val in (user.first_name, user.last_name, user.username, user.location):
+            clean = (val or "").strip().lower()
+            if len(clean) >= 3 and clean in lower:
+                return True
+    if history and _is_profile_query(history[-1][0]):
+        return True
+    return False
+
+
+def _build_user_profile_context(user: User | None) -> str:
+    """Format saved user profile details concisely for grounded personal answers."""
+    if user is None:
+        return "Guest user (not signed in; no saved profile details)."
+    full_name = " ".join(p for p in [user.first_name, user.last_name] if p and p.strip()).strip()
+    lines = [
+        f"- Full Name: {full_name or 'Not provided'}",
+        f"- Username: {user.username or 'Not provided'}",
+        f"- Date of Birth: {user.dob.strip() if user.dob and user.dob.strip() else 'Not provided'}",
+        f"- Gender: {user.gender.strip() if user.gender and user.gender.strip() else 'Not provided'}",
+        f"- Location: {user.location.strip() if user.location and user.location.strip() else 'Not provided'}",
+        f"- Email: {'Saved (hidden for privacy)' if user.email and user.email.strip() else 'Not provided'}",
+        f"- Phone: {'Saved (hidden for privacy)' if user.phone and user.phone.strip() else 'Not provided'}",
+    ]
+    return "\n".join(lines)
+
+
+def _resolve_device_datetime(query_text: str, client_datetime: str | None) -> str | None:
+    """Inject local device clock only when the prompt actually asks about date/time."""
+    if not _is_datetime_query(query_text):
+        return None
+    return (client_datetime or "").strip() or (
+        datetime.now().astimezone().strftime("%A, %B %d, %Y, %I:%M:%S %p (%Z)")
+    )
 
 _STOP_FILENAME_TOKENS = {"the", "and", "for", "new", "doc", "file", "pdf", "txt", "final", "copy", "v1", "v2"}
 
@@ -250,6 +334,36 @@ def create_session(
     return SessionOut.model_validate(session)
 
 
+@router.patch("/sessions/{session_id}", response_model=SessionOut)
+def rename_session(
+    session_id: int,
+    payload: SessionUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SessionOut:
+    session = db.scalar(
+        select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.user_id == current_user.id,
+        )
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Chat session not found.",
+        )
+    new_title = payload.title.strip()[:200]
+    if not new_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Session title must not be empty.",
+        )
+    session.title = new_title
+    db.commit()
+    db.refresh(session)
+    return SessionOut.model_validate(session)
+
+
 @router.delete("/sessions/{session_id}")
 def delete_session(
     session_id: int,
@@ -270,6 +384,29 @@ def delete_session(
     db.delete(session)
     db.commit()
     return {"deleted": True, "session_id": session_id}
+
+
+@router.delete("/messages/{query_log_id}")
+def delete_message(
+    query_log_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Delete a single user-owned chat turn (used by regenerate / edit & resend)."""
+    turn = db.scalar(
+        select(QueryLog).where(
+            QueryLog.id == query_log_id,
+            QueryLog.user_id == current_user.id,
+        )
+    )
+    if turn is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Message not found.",
+        )
+    db.delete(turn)
+    db.commit()
+    return {"deleted": True, "query_log_id": query_log_id}
 
 
 @router.get("/sessions/{session_id}/messages", response_model=list[MessageOut])
@@ -342,6 +479,665 @@ def get_session_messages(
             )
         )
     return messages
+
+
+# ---------- Guest Mode (stateless, in-memory only, zero DB/disk persistence) ----------
+MAX_GUEST_DOCS = 2
+_GUEST_TTL_SECONDS = 3600  # 1 hour idle cleanup
+_GUEST_ALLOWED_EXTS = {".pdf", ".txt"}
+_guest_lock = threading.Lock()
+_guest_stores: dict[str, dict] = {}
+
+
+def _cleanup_stale_guests_unlocked(now: float) -> None:
+    expired = [
+        gid
+        for gid, store in _guest_stores.items()
+        if now - store.get("last_used", now) > _GUEST_TTL_SECONDS
+    ]
+    for gid in expired:
+        _guest_stores.pop(gid, None)
+
+
+def _get_or_create_guest_store_unlocked(guest_id: str, now: float) -> dict:
+    _cleanup_stale_guests_unlocked(now)
+    store = _guest_stores.get(guest_id)
+    if store is None:
+        store = {
+            "docs": [],
+            "chunks": [],
+            "vectors": np.empty((0, 0), dtype=np.float32),
+            "next_doc_id": 1,
+            "last_used": now,
+        }
+        _guest_stores[guest_id] = store
+    else:
+        store["last_used"] = now
+    return store
+
+
+@router.post("/chat/guest/documents/upload", status_code=status.HTTP_201_CREATED)
+async def guest_upload_document(
+    request: Request,
+    guest_id: str = Form(..., min_length=6, max_length=100),
+    file: UploadFile = File(...),
+) -> dict[str, object]:
+    """Upload up to 2 temporary PDF/TXT files into RAM for a guest session."""
+    client_ip = request.client.host if request.client else "unknown"
+    chat_rate_limiter.check(f"guest_upload:{client_ip}")
+
+    now = time.monotonic()
+    with _guest_lock:
+        store = _get_or_create_guest_store_unlocked(guest_id, now)
+        if len(store["docs"]) >= MAX_GUEST_DOCS:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Guest upload limit reached ({MAX_GUEST_DOCS} files max). "
+                    "Please sign in or create an account to upload more documents."
+                ),
+            )
+
+    filename = Path(file.filename or "").name.strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="Missing filename.")
+    if Path(filename).suffix.lower() not in _GUEST_ALLOWED_EXTS:
+        raise HTTPException(status_code=400, detail="Only .pdf and .txt files are supported.")
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(file_bytes) > settings.MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="File exceeds the 10 MB maximum upload limit.")
+
+    try:
+        pages = extract_pages(file_bytes, filename)
+    except DocumentExtractionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Reserve a doc_id cleanly before embedding outside the lock
+    with _guest_lock:
+        store = _get_or_create_guest_store_unlocked(guest_id, time.monotonic())
+        if len(store["docs"]) >= MAX_GUEST_DOCS:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Guest upload limit reached ({MAX_GUEST_DOCS} files max). "
+                    "Please sign in or create an account to upload more documents."
+                ),
+            )
+        doc_id = store["next_doc_id"]
+        store["next_doc_id"] += 1
+
+    chunks = chunk_pages(pages=pages, doc_id=doc_id, user_id=0, filename=filename)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="Document yielded no indexable text chunks.")
+
+    try:
+        vectors = embed_texts([c["text"] for c in chunks])
+    except EmbeddingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    doc_meta = {
+        "id": doc_id,
+        "filename": filename,
+        "file_size_bytes": len(file_bytes),
+        "chunk_count": len(chunks),
+        "status": "indexed",
+    }
+
+    with _guest_lock:
+        store = _get_or_create_guest_store_unlocked(guest_id, time.monotonic())
+        if len(store["docs"]) >= MAX_GUEST_DOCS:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Guest upload limit reached ({MAX_GUEST_DOCS} files max). "
+                    "Please sign in or create an account to upload more documents."
+                ),
+            )
+        existing_vecs = store["vectors"]
+        if existing_vecs.size > 0 and existing_vecs.shape[1] == vectors.shape[1]:
+            store["vectors"] = np.vstack([existing_vecs, vectors.astype(np.float32)])
+            store["chunks"].extend(chunks)
+        else:
+            store["vectors"] = vectors.astype(np.float32)
+            store["chunks"] = list(chunks)
+        store["docs"].append(doc_meta)
+
+    return doc_meta
+
+
+@router.delete("/chat/guest/documents/{doc_id}")
+def guest_delete_document(doc_id: int, guest_id: str) -> dict[str, object]:
+    """Remove a temporary in-memory document from a guest session."""
+    with _guest_lock:
+        store = _guest_stores.get(guest_id)
+        if not store:
+            raise HTTPException(status_code=404, detail="Guest document not found.")
+        before_docs = len(store["docs"])
+        store["docs"] = [d for d in store["docs"] if d["id"] != doc_id]
+        if len(store["docs"]) == before_docs:
+            raise HTTPException(status_code=404, detail="Guest document not found.")
+
+        keep_idx = [i for i, c in enumerate(store["chunks"]) if c.get("doc_id") != doc_id]
+        removed = len(store["chunks"]) - len(keep_idx)
+        store["chunks"] = [store["chunks"][i] for i in keep_idx]
+        store["vectors"] = (
+            store["vectors"][keep_idx]
+            if keep_idx
+            else np.empty((0, 0), dtype=np.float32)
+        )
+        store["last_used"] = time.monotonic()
+
+    return {"deleted": True, "doc_id": doc_id, "removed_chunks": removed}
+
+
+@router.post("/chat/guest", response_model=GuestChatResponse)
+def guest_chat(payload: GuestChatRequest, request: Request) -> GuestChatResponse:
+    """Stateless chat for guest users (supports up to 2 in-memory docs); nothing saved to DB."""
+    client_ip = request.client.host if request.client else "unknown"
+    chat_rate_limiter.check(f"guest:{client_ip}")
+
+    total_start = time.perf_counter()
+    query_text = payload.query.strip()
+    if not query_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Query must not be empty.",
+        )
+
+    reset_context = _should_reset_context(query_text)
+    if reset_context or _is_small_talk(query_text):
+        history: list[tuple[str, str]] = []
+    else:
+        tail = payload.history[-settings.CHAT_HISTORY_TURNS :]
+        history = [(t.user_query, t.bot_response) for t in tail]
+
+    # Snapshot guest in-memory docs if present
+    guest_docs: list[tuple[int, str]] = []
+    chunks_snap: list[dict] = []
+    vectors_snap = np.empty((0, 0), dtype=np.float32)
+    if payload.guest_id and payload.use_rag and not _is_small_talk(query_text):
+        with _guest_lock:
+            store = _guest_stores.get(payload.guest_id)
+            if store and store["chunks"] and store["vectors"].size > 0:
+                store["last_used"] = time.monotonic()
+                guest_docs = [(d["id"], d["filename"]) for d in reversed(store["docs"])]
+                chunks_snap = list(store["chunks"])
+                vectors_snap = store["vectors"].copy()
+
+    filenames = [d[1] for d in guest_docs]
+    latest_doc_id = guest_docs[0][0] if guest_docs else None
+    has_prior_turns = len(history) > 0
+    is_overview = _is_overview_query(query_text)
+    named_doc_id = _match_doc_id_by_filename(query_text, guest_docs) if guest_docs else None
+    target_doc_id = named_doc_id if named_doc_id is not None else latest_doc_id
+    explicit_doc_ref = bool(filenames) and (
+        _mentions_documents(query_text) or named_doc_id is not None
+    )
+
+    should_try_rag = bool(chunks_snap) and _needs_rag(
+        query_text,
+        reset_context,
+        filenames,
+        has_prior_turns=has_prior_turns,
+        last_turn_was_rag=False,
+    )
+
+    retrieval_ms = 0.0
+    retrieved_sources: list[dict] = []
+    if should_try_rag:
+        t_ret = time.perf_counter()
+        if is_overview and len(query_text.split()) <= 8:
+            retrieved_sources = sample_overview_from_chunks(
+                chunks_snap, doc_id=target_doc_id, max_chunks=4
+            )
+        else:
+            try:
+                retrieved_sources = _cosine_search_arrays(chunks_snap, vectors_snap, query_text)
+            except EmbeddingError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            if not retrieved_sources and is_overview:
+                retrieved_sources = sample_overview_from_chunks(
+                    chunks_snap, doc_id=target_doc_id, max_chunks=4
+                )
+        retrieval_ms = round((time.perf_counter() - t_ret) * 1000.0, 2)
+
+    use_rag_mode = should_try_rag and (bool(retrieved_sources) or explicit_doc_ref)
+    mode: Literal["rag", "general"] = "rag" if use_rag_mode else "general"
+
+    device_datetime = _resolve_device_datetime(query_text, payload.client_datetime)
+    profile_ctx = (
+        _build_user_profile_context(None)
+        if _needs_profile_context(query_text, None, history)
+        else None
+    )
+
+    try:
+        llm_result = generate_answer(
+            query=query_text,
+            history=history,
+            sources=retrieved_sources,
+            use_rag_prompt=use_rag_mode,
+            current_datetime=device_datetime,
+            user_profile_context=profile_ctx,
+        )
+    except LLMCallError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    public_sources = [
+        {
+            "document_name": src["document_name"],
+            "page": src["page"],
+            "score": src["score"],
+            "excerpt": src["excerpt"],
+        }
+        for src in retrieved_sources
+    ]
+
+    total_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+    return GuestChatResponse(
+        answer=llm_result["answer"],
+        mode=mode,
+        sources=[SourceItem.model_validate(s) for s in public_sources],
+        latency=LatencyInfo(
+            retrieval_ms=retrieval_ms,
+            llm_ms=llm_result["llm_ms"],
+            total_latency_ms=total_ms,
+            prompt_tokens=llm_result["prompt_tokens"],
+            response_tokens=llm_result["response_tokens"],
+        ),
+    )
+
+
+def _sse_event(event_type: str, data: dict) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/chat/guest/stream")
+def guest_chat_stream(payload: GuestChatRequest, request: Request):
+    """SSE token-streaming chat for guests (in-memory 2-file RAG, zero DB persistence)."""
+    client_ip = request.client.host if request.client else "unknown"
+    chat_rate_limiter.check(f"guest:{client_ip}")
+
+    total_start = time.perf_counter()
+    query_text = payload.query.strip()
+    if not query_text:
+        raise HTTPException(status_code=400, detail="Query must not be empty.")
+
+    reset_context = _should_reset_context(query_text)
+    if reset_context or _is_small_talk(query_text):
+        history: list[tuple[str, str]] = []
+    else:
+        tail = payload.history[-settings.CHAT_HISTORY_TURNS :]
+        history = [(t.user_query, t.bot_response) for t in tail]
+
+    guest_docs: list[tuple[int, str]] = []
+    chunks_snap: list[dict] = []
+    vectors_snap = np.empty((0, 0), dtype=np.float32)
+    attached_set: set[int] | None = (
+        set(payload.attached_doc_ids) if payload.attached_doc_ids is not None else None
+    )
+    skip_rag_due_to_empty_attach = attached_set is not None and len(attached_set) == 0
+
+    if (
+        payload.guest_id
+        and payload.use_rag
+        and not skip_rag_due_to_empty_attach
+        and not _is_small_talk(query_text)
+    ):
+        with _guest_lock:
+            store = _guest_stores.get(payload.guest_id)
+            if store and store["chunks"] and store["vectors"].size > 0:
+                store["last_used"] = time.monotonic()
+                all_docs = [(d["id"], d["filename"]) for d in reversed(store["docs"])]
+                if attached_set is not None:
+                    guest_docs = [d for d in all_docs if d[0] in attached_set]
+                    keep = [i for i, c in enumerate(store["chunks"]) if c.get("doc_id") in attached_set]
+                    chunks_snap = [store["chunks"][i] for i in keep]
+                    vectors_snap = (
+                        store["vectors"][keep].copy() if keep else np.empty((0, 0), dtype=np.float32)
+                    )
+                else:
+                    guest_docs = all_docs
+                    chunks_snap = list(store["chunks"])
+                    vectors_snap = store["vectors"].copy()
+
+    filenames = [d[1] for d in guest_docs]
+    latest_doc_id = guest_docs[0][0] if guest_docs else None
+    is_overview = _is_overview_query(query_text)
+    named_doc_id = _match_doc_id_by_filename(query_text, guest_docs) if guest_docs else None
+    target_doc_id = named_doc_id if named_doc_id is not None else latest_doc_id
+    explicit_doc_ref = bool(filenames) and (
+        bool(attached_set) or _mentions_documents(query_text) or named_doc_id is not None
+    )
+    # When user explicitly attached doc(s) to this prompt, always use RAG on those docs
+    should_try_rag = bool(chunks_snap) and (
+        bool(attached_set)
+        or _needs_rag(
+            query_text,
+            reset_context,
+            filenames,
+            has_prior_turns=len(history) > 0,
+            last_turn_was_rag=False,
+        )
+    )
+
+    retrieval_ms = 0.0
+    retrieved_sources: list[dict] = []
+    if should_try_rag:
+        t_ret = time.perf_counter()
+        if is_overview and len(query_text.split()) <= 8:
+            retrieved_sources = sample_overview_from_chunks(
+                chunks_snap, doc_id=target_doc_id, max_chunks=4
+            )
+        else:
+            try:
+                retrieved_sources = _cosine_search_arrays(
+                    chunks_snap, vectors_snap, query_text, doc_ids=attached_set
+                )
+            except EmbeddingError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            if not retrieved_sources and (is_overview or bool(attached_set)):
+                retrieved_sources = sample_overview_from_chunks(
+                    chunks_snap, doc_id=target_doc_id, max_chunks=4
+                )
+        retrieval_ms = round((time.perf_counter() - t_ret) * 1000.0, 2)
+
+    use_rag_mode = should_try_rag and (bool(retrieved_sources) or explicit_doc_ref)
+    mode: Literal["rag", "general"] = "rag" if use_rag_mode else "general"
+    public_sources = [
+        {
+            "document_name": src["document_name"],
+            "page": src["page"],
+            "score": src["score"],
+            "excerpt": src["excerpt"],
+        }
+        for src in retrieved_sources
+    ]
+    device_datetime = _resolve_device_datetime(query_text, payload.client_datetime)
+    profile_ctx = (
+        _build_user_profile_context(None)
+        if _needs_profile_context(query_text, None, history)
+        else None
+    )
+
+    def event_stream():
+        yield _sse_event(
+            "meta",
+            {
+                "mode": mode,
+                "sources": public_sources,
+                "retrieval_ms": retrieval_ms,
+            },
+        )
+        try:
+            for item in generate_answer_stream(
+                query=query_text,
+                history=history,
+                sources=retrieved_sources,
+                use_rag_prompt=use_rag_mode,
+                current_datetime=device_datetime,
+                user_profile_context=profile_ctx,
+            ):
+                if item["type"] == "token":
+                    yield _sse_event("token", {"text": item["text"]})
+                elif item["type"] == "done":
+                    total_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+                    yield _sse_event(
+                        "done",
+                        {
+                            "answer": item["answer"],
+                            "mode": mode,
+                            "sources": public_sources,
+                            "latency": {
+                                "retrieval_ms": retrieval_ms,
+                                "llm_ms": item["llm_ms"],
+                                "total_latency_ms": total_ms,
+                                "prompt_tokens": item["prompt_tokens"],
+                                "response_tokens": item["response_tokens"],
+                            },
+                        },
+                    )
+        except LLMCallError as exc:
+            yield _sse_event("error", {"detail": exc.message, "status": exc.status_code})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/chat/stream")
+def chat_stream(
+    payload: ChatRequest,
+    current_user: User = Depends(enforce_chat_rate_limit),
+    db: Session = Depends(get_db),
+):
+    """SSE token-streaming chat for authenticated users with full SQL persistence."""
+    total_start = time.perf_counter()
+    query_text = payload.query.strip()
+    if not query_text:
+        raise HTTPException(status_code=400, detail="Query must not be empty.")
+
+    if payload.session_id is not None:
+        session = db.scalar(
+            select(ChatSession).where(
+                ChatSession.id == payload.session_id,
+                ChatSession.user_id == current_user.id,
+            )
+        )
+        if session is None:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
+    else:
+        title = query_text[:50].strip() or "New Chat"
+        session = ChatSession(user_id=current_user.id, title=title)
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+
+    reset_context = _should_reset_context(query_text)
+    if reset_context:
+        recent_turns = []
+        history = []
+    else:
+        recent_turns = db.scalars(
+            select(QueryLog)
+            .where(QueryLog.session_id == session.id, QueryLog.user_id == current_user.id)
+            .order_by(QueryLog.created_at.desc(), QueryLog.id.desc())
+            .limit(settings.CHAT_HISTORY_TURNS)
+        ).all()
+        history = (
+            []
+            if _is_small_talk(query_text)
+            else [(turn.user_query, turn.bot_response) for turn in reversed(recent_turns)]
+        )
+
+    user_docs: list[tuple[int, str]] = []
+    filenames: list[str] = []
+    latest_doc_id: int | None = None
+    has_vectors = False
+    attached_set: set[int] | None = (
+        set(payload.attached_doc_ids) if payload.attached_doc_ids is not None else None
+    )
+    skip_rag_due_to_empty_attach = attached_set is not None and len(attached_set) == 0
+
+    if payload.use_rag and not skip_rag_due_to_empty_attach and not _is_small_talk(query_text):
+        has_vectors = has_indexed_vectors(current_user.id)
+        if has_vectors:
+            rows = db.execute(
+                select(Document.id, Document.filename)
+                .where(Document.user_id == current_user.id)
+                .order_by(Document.uploaded_at.desc(), Document.id.desc())
+            ).all()
+            if attached_set is not None:
+                rows = [r for r in rows if r[0] in attached_set]
+            if rows:
+                user_docs = [(r[0], r[1]) for r in rows]
+                latest_doc_id = user_docs[0][0]
+                filenames = [r[1] for r in user_docs]
+
+    has_prior_turns = len(recent_turns) > 0
+    last_turn_was_rag = bool(recent_turns and recent_turns[0].mode == "rag")
+    is_overview = _is_overview_query(query_text)
+    named_doc_id = _match_doc_id_by_filename(query_text, user_docs) if user_docs else None
+    target_doc_id = named_doc_id if named_doc_id is not None else latest_doc_id
+    explicit_doc_ref = bool(filenames) and (
+        bool(attached_set) or _mentions_documents(query_text) or named_doc_id is not None
+    )
+    # When user explicitly attached doc(s) to this prompt, run RAG strictly on them
+    should_try_rag = bool(user_docs) and (
+        bool(attached_set)
+        or _needs_rag(
+            query_text,
+            reset_context,
+            filenames,
+            has_prior_turns=has_prior_turns,
+            last_turn_was_rag=last_turn_was_rag,
+        )
+    )
+
+    retrieval_ms = 0.0
+    retrieved_sources: list[dict] = []
+    if should_try_rag:
+        t_ret = time.perf_counter()
+        if is_overview and len(query_text.split()) <= 8:
+            retrieved_sources = get_overview_chunks(
+                current_user.id, doc_id=target_doc_id, max_chunks=4
+            )
+        else:
+            try:
+                retrieved_sources = search_similar(
+                    current_user.id, query_text, doc_ids=attached_set
+                )
+            except EmbeddingError as exc:
+                retrieval_ms = (time.perf_counter() - t_ret) * 1000.0
+                total_ms = (time.perf_counter() - total_start) * 1000.0
+                _record_failed_latency(
+                    db, current_user.id, retrieval_ms, 0.0, total_ms, exc.status_code, str(exc)
+                )
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            if not retrieved_sources and (is_overview or bool(attached_set)):
+                retrieved_sources = get_overview_chunks(
+                    current_user.id, doc_id=target_doc_id, max_chunks=4
+                )
+        retrieval_ms = round((time.perf_counter() - t_ret) * 1000.0, 2)
+
+    use_rag_mode = should_try_rag and (bool(retrieved_sources) or explicit_doc_ref)
+    mode: Literal["rag", "general"] = "rag" if use_rag_mode else "general"
+    public_sources = [
+        {
+            "document_name": src["document_name"],
+            "page": src["page"],
+            "score": src["score"],
+            "excerpt": src["excerpt"],
+        }
+        for src in retrieved_sources
+    ]
+    device_datetime = _resolve_device_datetime(query_text, payload.client_datetime)
+    profile_ctx = (
+        _build_user_profile_context(current_user)
+        if _needs_profile_context(query_text, current_user, history)
+        else None
+    )
+
+    session_id_val = session.id
+    user_id_val = current_user.id
+    should_retitle = (not recent_turns) and (session.title == "New Chat")
+
+    def event_stream():
+        yield _sse_event(
+            "meta",
+            {
+                "session_id": session_id_val,
+                "mode": mode,
+                "sources": public_sources,
+                "retrieval_ms": retrieval_ms,
+            },
+        )
+        try:
+            for item in generate_answer_stream(
+                query=query_text,
+                history=history,
+                sources=retrieved_sources,
+                use_rag_prompt=use_rag_mode,
+                current_datetime=device_datetime,
+                user_profile_context=profile_ctx,
+            ):
+                if item["type"] == "token":
+                    yield _sse_event("token", {"text": item["text"]})
+                elif item["type"] == "done":
+                    total_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+                    from app.database import SessionLocal
+
+                    with SessionLocal() as stream_db:
+                        if should_retitle:
+                            s_obj = stream_db.get(ChatSession, session_id_val)
+                            if s_obj is not None and s_obj.title == "New Chat":
+                                s_obj.title = query_text[:50].strip() or "New Chat"
+
+                        ql = QueryLog(
+                            session_id=session_id_val,
+                            user_id=user_id_val,
+                            user_query=query_text,
+                            bot_response=item["answer"],
+                            mode=mode,
+                            sources_json=json.dumps(public_sources, ensure_ascii=False),
+                            model_name=item["model_name"],
+                        )
+                        stream_db.add(ql)
+                        stream_db.flush()
+
+                        stream_db.add(
+                            LatencyLog(
+                                query_log_id=ql.id,
+                                user_id=user_id_val,
+                                retrieval_ms=retrieval_ms,
+                                llm_ms=item["llm_ms"],
+                                total_latency_ms=total_ms,
+                                prompt_tokens=item["prompt_tokens"],
+                                response_tokens=item["response_tokens"],
+                                status_code=200,
+                                error_message=None,
+                            )
+                        )
+                        stream_db.commit()
+                        ql_id = ql.id
+
+                    yield _sse_event(
+                        "done",
+                        {
+                            "session_id": session_id_val,
+                            "query_log_id": ql_id,
+                            "answer": item["answer"],
+                            "mode": mode,
+                            "sources": public_sources,
+                            "latency": {
+                                "retrieval_ms": retrieval_ms,
+                                "llm_ms": item["llm_ms"],
+                                "total_latency_ms": total_ms,
+                                "prompt_tokens": item["prompt_tokens"],
+                                "response_tokens": item["response_tokens"],
+                            },
+                        },
+                    )
+        except LLMCallError as exc:
+            total_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+            from app.database import SessionLocal
+
+            with SessionLocal() as err_db:
+                _record_failed_latency(
+                    err_db, user_id_val, retrieval_ms, exc.llm_ms, total_ms, exc.status_code, exc.message
+                )
+            yield _sse_event("error", {"detail": exc.message, "status": exc.status_code})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # ---------- Chat ----------
@@ -462,8 +1258,11 @@ def chat(
     mode: Literal["rag", "general"] = "rag" if use_rag_mode else "general"
 
     # Resolve device date/time (fallback to server local clock if omitted by API caller)
-    device_datetime = (payload.client_datetime or "").strip() or (
-        datetime.now().astimezone().strftime("%A, %B %d, %Y, %I:%M:%S %p (%Z)")
+    device_datetime = _resolve_device_datetime(query_text, payload.client_datetime)
+    profile_ctx = (
+        _build_user_profile_context(current_user)
+        if _needs_profile_context(query_text, current_user, history)
+        else None
     )
 
     # Call local Ollama LLM
@@ -474,6 +1273,7 @@ def chat(
             sources=retrieved_sources,
             use_rag_prompt=use_rag_mode,
             current_datetime=device_datetime,
+            user_profile_context=profile_ctx,
         )
     except LLMCallError as exc:
         total_ms = (time.perf_counter() - total_start) * 1000.0

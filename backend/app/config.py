@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     OLLAMA_MODEL: str = "llama3.2"
     OLLAMA_EMBEDDING_MODEL: str = "nomic-embed-text"
     OLLAMA_TIMEOUT_SECONDS: int = 120
+    OLLAMA_KEEP_ALIVE: str = "30m"
+    OLLAMA_NUM_CTX: int = 2048
 
     # Auth & DB
     JWT_SECRET_KEY: str = ""
@@ -44,7 +46,7 @@ class Settings(BaseSettings):
     EMBEDDING_BATCH_SIZE: int = 40
     RAG_TOP_K: int = 3
     RAG_MIN_SCORE: float = 0.45
-    CHAT_HISTORY_TURNS: int = 10
+    CHAT_HISTORY_TURNS: int = 4
     RATE_LIMIT_PER_MINUTE: int = 20
 
     @property

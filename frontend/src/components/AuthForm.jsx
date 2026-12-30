@@ -1,13 +1,14 @@
 import { useState } from "react";
-import { AlertCircle, Eye, EyeOff, Loader2, MessageSquareDot } from "lucide-react";
+import { AlertCircle, AlertTriangle, Eye, EyeOff, Loader2, MessageSquareDot } from "lucide-react";
 import { api, saveAuth } from "../api/client";
 
-export default function AuthForm({ onAuthenticated }) {
+export default function AuthForm({ onAuthenticated, onContinueAsGuest }) {
   const [mode, setMode] = useState("login");
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [showGuestWarning, setShowGuestWarning] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -159,8 +160,59 @@ export default function AuthForm({ onAuthenticated }) {
           >
             {isRegister ? "Sign In" : "Create Account"}
           </button>
+          {onContinueAsGuest && (
+            <button
+              type="button"
+              className="btn-ghost guest-skip-btn"
+              onClick={() => setShowGuestWarning(true)}
+              disabled={loading}
+            >
+              Skip &amp; Continue as Guest
+            </button>
+          )}
         </div>
       </div>
+
+      {showGuestWarning && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Guest mode warning"
+          onClick={() => setShowGuestWarning(false)}
+        >
+          <div className="guest-warning-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="guest-warning-title">
+              <AlertTriangle size={18} />
+              <span>Continue as Guest?</span>
+            </div>
+            <p className="guest-warning-body">
+              Your chats and data will <strong>not be saved</strong> if you continue as a
+              guest. If you want to save your chat history or upload documents, please sign
+              in or create an account.
+            </p>
+            <div className="guest-warning-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setShowGuestWarning(false)}
+              >
+                Go Back &amp; Sign In
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  setShowGuestWarning(false);
+                  onContinueAsGuest();
+                }}
+              >
+                Continue as Guest
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

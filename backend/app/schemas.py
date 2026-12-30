@@ -78,6 +78,10 @@ class SessionCreateRequest(BaseModel):
     title: str = Field(default="New Chat", min_length=1, max_length=200)
 
 
+class SessionUpdateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+
+
 class SessionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -129,6 +133,7 @@ class ChatRequest(BaseModel):
     session_id: int | None = None
     query: str = Field(..., min_length=1, max_length=8000)
     use_rag: bool = True
+    attached_doc_ids: list[int] | None = None
     client_datetime: str | None = Field(default=None, max_length=120)
 
 
@@ -137,6 +142,27 @@ class ChatResponse(BaseModel):
     query_log_id: int
     answer: str
     mode: Literal["rag", "general"]
+    sources: list[SourceItem] = Field(default_factory=list)
+    latency: LatencyInfo
+
+
+class GuestHistoryTurn(BaseModel):
+    user_query: str = Field(..., max_length=8000)
+    bot_response: str = Field(..., max_length=16000)
+
+
+class GuestChatRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=8000)
+    history: list[GuestHistoryTurn] = Field(default_factory=list)
+    guest_id: str | None = Field(default=None, max_length=100)
+    use_rag: bool = True
+    attached_doc_ids: list[int] | None = None
+    client_datetime: str | None = Field(default=None, max_length=120)
+
+
+class GuestChatResponse(BaseModel):
+    answer: str
+    mode: Literal["rag", "general"] = "general"
     sources: list[SourceItem] = Field(default_factory=list)
     latency: LatencyInfo
 

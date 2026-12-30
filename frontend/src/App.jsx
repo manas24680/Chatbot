@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   BarChart3,
+  Check,
+  Download,
   FileText,
   Loader2,
+  LogIn,
   LogOut,
   MessageCircle,
   MessageSquareDot,
@@ -25,8 +29,25 @@ import ProfileModal from "./components/ProfileModal";
 import Sidebar from "./components/Sidebar";
 import TranslateButton from "./components/TranslateButton";
 
+const MAX_GUEST_DOCS = 2;
+
+function createGuestId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `guest-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function App() {
   const [user, setUser] = useState(getStoredUser);
+  const [isGuest, setIsGuest] = useState(false);
+  const [guestId, setGuestId] = useState("");
+  const [guestDocs, setGuestDocs] = useState([]);
+  const [guestLimitModalOpen, setGuestLimitModalOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(null);
+  const [deletingConfirmed, setDeletingConfirmed] = useState(false);
+  const [toastMsg, setToastMsg] = useState("");
+  const toastTimerRef = useRef(null);
   const [avatarUrl, setAvatarUrl] = useState(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [isNewSignupProfile, setIsNewSignupProfile] = useState(false);
@@ -42,11 +63,37 @@ export default function App() {
   const [loadingMessages, setLoadingMessages] = useState(false);
 
   const [documents, setDocuments] = useState([]);
+  const [pendingDocs, setPendingDocs] = useState([]);
+  const [guestUploadedCount, setGuestUploadedCount] = useState(0);
+  const [pendingAttachedNames, setPendingAttachedNames] = useState([]);
   const [useRag, setUseRag] = useState(true);
 
   const [sending, setSending] = useState(false);
+  const [queuedMessages, setQueuedMessages] = useState([]);
   const [pendingQuery, setPendingQuery] = useState("");
+  const [streamingAnswer, setStreamingAnswer] = useState("");
+  const [streamingMode, setStreamingMode] = useState(null);
+  const [streamingSources, setStreamingSources] = useState([]);
   const [chatError, setChatError] = useState("");
+  const streamAbortRef = useRef(null);
+  const sendingRef = useRef(false);
+  const streamingAnswerRef = useRef("");
+  const streamingMetaRef = useRef({ mode: "general", sources: [], session_id: null });
+
+  const showToast = useCallback((message) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastMsg(message);
+    toastTimerRef.current = setTimeout(() => {
+      setToastMsg("");
+      toastTimerRef.current = null;
+    }, 2000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const refreshAvatar = useCallback(async (targetUser) => {
     if (!targetUser?.has_avatar) {
@@ -67,9 +114,23 @@ export default function App() {
     }
   }, []);
 
+  function abortActiveStream() {
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+  }
+
   const handleLogout = useCallback(() => {
+    abortActiveStream();
     clearAuth();
     setUser(null);
+    setIsGuest(false);
+    setGuestId("");
+    setGuestDocs([]);
+    setGuestLimitModalOpen(false);
+    setConfirmDelete(null);
+    setDeletingConfirmed(false);
     setAvatarUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
@@ -80,11 +141,42 @@ export default function App() {
     setActiveSessionId(null);
     setMessages([]);
     setDocuments([]);
+    setPendingDocs([]);
+    setGuestUploadedCount(0);
+    setPendingAttachedNames([]);
+    sendingRef.current = false;
     setSending(false);
+    setQueuedMessages([]);
     setPendingQuery("");
+    setStreamingAnswer("");
+    setStreamingMode(null);
+    setStreamingSources([]);
     setChatError("");
     setActiveTab("chat");
   }, []);
+
+  function handleExitGuestToSignIn() {
+    abortActiveStream();
+    setIsGuest(false);
+    setGuestId("");
+    setGuestDocs([]);
+    setPendingDocs([]);
+    setGuestUploadedCount(0);
+    setPendingAttachedNames([]);
+    setGuestLimitModalOpen(false);
+    setConfirmDelete(null);
+    setDeletingConfirmed(false);
+    setMessages([]);
+    setChatError("");
+    setPendingQuery("");
+    setStreamingAnswer("");
+    setStreamingMode(null);
+    setStreamingSources([]);
+    sendingRef.current = false;
+    setSending(false);
+    setQueuedMessages([]);
+    setActiveTab("chat");
+  }
 
   useEffect(() => {
     setUnauthorizedHandler(handleLogout);
@@ -137,23 +229,120 @@ export default function App() {
     setDocuments(docs);
   }, []);
 
+  const handleSidebarDocUploaded = useCallback((doc) => {
+    if (!doc) return;
+    setPendingDocs((prev) =>
+      prev.some((d) => d.id === doc.id) ? prev : [...prev, doc]
+    );
+    setUseRag(true);
+  }, []);
+
   const handleUploadDocument = useCallback(
     async (file) => {
+      if (isGuest) {
+        if (guestUploadedCount >= MAX_GUEST_DOCS) {
+          setGuestLimitModalOpen(true);
+          return null;
+        }
+        const activeGuestId = guestId || createGuestId();
+        if (!guestId) setGuestId(activeGuestId);
+        const uploaded = await api.uploadGuestDocument(activeGuestId, file);
+        setGuestDocs((prev) => [uploaded, ...prev]);
+        setGuestUploadedCount((n) => n + 1);
+        setPendingDocs((prev) =>
+          prev.some((d) => d.id === uploaded.id) ? prev : [...prev, uploaded]
+        );
+        setUseRag(true);
+        return uploaded;
+      }
       const uploaded = await api.uploadDocument(file);
       await refreshDocuments();
+      setPendingDocs((prev) =>
+        prev.some((d) => d.id === uploaded.id) ? prev : [...prev, uploaded]
+      );
       setUseRag(true);
       return uploaded;
     },
-    [refreshDocuments]
+    [isGuest, guestUploadedCount, guestId, refreshDocuments]
   );
+
+  const handleDetachPendingDoc = useCallback((docId) => {
+    setPendingDocs((prev) => prev.filter((d) => d.id !== docId));
+  }, []);
 
   const handleDeleteDocument = useCallback(
     async (docId) => {
+      if (isGuest) {
+        if (guestId) {
+          await api.deleteGuestDocument(guestId, docId);
+        }
+        setGuestDocs((prev) => prev.filter((d) => d.id !== docId));
+        setPendingDocs((prev) => prev.filter((d) => d.id !== docId));
+        setGuestUploadedCount((n) => Math.max(0, n - 1));
+        return;
+      }
       await api.deleteDocument(docId);
+      setPendingDocs((prev) => prev.filter((d) => d.id !== docId));
       await refreshDocuments();
     },
-    [refreshDocuments]
+    [isGuest, guestId, refreshDocuments]
   );
+
+  const requestDeleteDocument = useCallback(
+    (docId) => {
+      const pool = isGuest ? [...pendingDocs, ...guestDocs] : [...pendingDocs, ...documents];
+      const target = pool.find((d) => d.id === docId);
+      setConfirmDelete({
+        type: "document",
+        id: docId,
+        label: target?.filename || "this document",
+      });
+    },
+    [isGuest, pendingDocs, guestDocs, documents]
+  );
+
+  const requestDeleteSession = useCallback(
+    (sessionId) => {
+      const target = sessions.find((s) => s.id === sessionId);
+      setConfirmDelete({
+        type: "session",
+        id: sessionId,
+        label: target?.title || "this conversation",
+      });
+    },
+    [sessions]
+  );
+
+  async function executeConfirmedDelete() {
+    if (!confirmDelete || deletingConfirmed) return;
+    setDeletingConfirmed(true);
+    setChatError("");
+    try {
+      if (confirmDelete.type === "session") {
+        await handleDeleteSession(confirmDelete.id);
+        showToast("Chat deleted");
+      } else {
+        await handleDeleteDocument(confirmDelete.id);
+        showToast("Document removed");
+      }
+      setConfirmDelete(null);
+    } catch (err) {
+      setChatError(err.message || `Failed to delete ${confirmDelete.type}.`);
+    } finally {
+      setDeletingConfirmed(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    function onKeyDown(e) {
+      if (e.key === "Escape" && !deletingConfirmed) {
+        setConfirmDelete(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmDelete, deletingConfirmed]);
 
   useEffect(() => {
     if (user) {
@@ -165,6 +354,7 @@ export default function App() {
     setActiveSessionId(sessionId);
     setActiveTab("chat");
     setFocusTrigger((n) => n + 1);
+    setQueuedMessages([]);
     setChatError("");
     setLoadingMessages(true);
     try {
@@ -181,6 +371,7 @@ export default function App() {
   function handleNewChat() {
     setActiveSessionId(null);
     setMessages([]);
+    setQueuedMessages([]);
     setChatError("");
     setActiveTab("chat");
     setFocusTrigger((n) => n + 1);
@@ -199,44 +390,294 @@ export default function App() {
     }
   }
 
-  async function handleSendMessage(query) {
-    setPendingQuery(query);
-    setSending(true);
-    setChatError("");
+  const handleSubmitFeedback = useCallback(async (queryLogId, rating, comment = null) => {
+    const saved = await api.submitFeedback({
+      query_log_id: queryLogId,
+      rating,
+      comment,
+    });
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.query_log_id === queryLogId ? { ...m, feedback: saved } : m
+      )
+    );
+    showToast("Feedback saved");
+    return saved;
+  }, [showToast]);
+
+  async function handleRenameSession(sessionId, newTitle) {
     try {
-      const res = await api.sendChat({
-        session_id: activeSessionId,
-        query,
-        use_rag: useRag,
-      });
-
-      const isNewSession = activeSessionId === null || activeSessionId !== res.session_id;
-      setActiveSessionId(res.session_id);
-
-      const newTurn = {
-        query_log_id: res.query_log_id,
-        session_id: res.session_id,
-        user_query: query,
-        bot_response: res.answer,
-        mode: res.mode,
-        sources: res.sources,
-        latency: res.latency,
-        feedback: null,
-        created_at: new Date().toISOString(),
-      };
-      setMessages((prev) => [...prev, newTurn]);
-
-      if (isNewSession || messages.length === 0) {
-        const updatedSessions = await api.listSessions();
-        setSessions(updatedSessions);
-      }
+      const updated = await api.renameSession(sessionId, newTitle);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? updated : s))
+      );
+      showToast("Chat renamed");
     } catch (err) {
-      setChatError(err.message || "Failed to send message.");
-    } finally {
-      setPendingQuery("");
-      setSending(false);
+      setChatError(err.message || "Failed to rename session.");
     }
   }
+
+  function handleExportChat() {
+    if (!messages.length) return;
+    const activeSess = sessions.find((s) => s.id === activeSessionId);
+    const title = activeSess?.title || (isGuest ? "Guest Chat" : "Chatbot Conversation");
+    const lines = [`# ${title}`, `_Exported: ${new Date().toLocaleString()}_`, ""];
+    for (const msg of messages) {
+      lines.push(`## You\n\n${msg.user_query}\n`);
+      lines.push(`## Chatbot (${msg.mode === "rag" ? "RAG" : "General"})\n\n${msg.bot_response}\n`);
+      if (msg.sources?.length) {
+        const cited = msg.sources
+          .map((s) => `- ${s.document_name} (Page ${s.page}, ${Math.round((s.score || 0) * 100)}%)`)
+          .join("\n");
+        lines.push(`**Sources:**\n${cited}\n`);
+      }
+      lines.push("---\n");
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const safeSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "chat";
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${safeSlug}.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  function handleStopGenerating() {
+    const partial = streamingAnswerRef.current.trim();
+    const meta = streamingMetaRef.current;
+    const q = pendingQuery;
+    abortActiveStream();
+    if (partial && q) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          query_log_id: `stopped-${Date.now()}`,
+          session_id: meta.session_id ?? activeSessionId,
+          user_query: q,
+          bot_response: partial,
+          mode: meta.mode || "general",
+          sources: meta.sources || [],
+          latency: null,
+          stopped: true,
+          feedback: null,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    }
+    streamingAnswerRef.current = "";
+    setStreamingAnswer("");
+    setStreamingMode(null);
+    setStreamingSources([]);
+    setPendingAttachedNames([]);
+    setPendingQuery("");
+    sendingRef.current = false;
+    setSending(false);
+  }
+
+  const runSendMessage = useCallback(
+    async ({ query, attachedIds = [], attachedNames = [] }) => {
+      abortActiveStream();
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+      sendingRef.current = true;
+
+      streamingAnswerRef.current = "";
+      streamingMetaRef.current = {
+        mode: "general",
+        sources: [],
+        session_id: activeSessionId,
+      };
+      setPendingQuery(query);
+      setPendingAttachedNames(attachedNames);
+      setStreamingAnswer("");
+      setStreamingMode(null);
+      setStreamingSources([]);
+      setSending(true);
+      setChatError("");
+
+      try {
+        const onMeta = (meta) => {
+          streamingMetaRef.current = {
+            mode: meta.mode || "general",
+            sources: meta.sources || [],
+            session_id: meta.session_id ?? activeSessionId,
+          };
+          setStreamingMode(meta.mode || "general");
+          setStreamingSources(meta.sources || []);
+          if (meta.session_id != null) {
+            setActiveSessionId(meta.session_id);
+          }
+        };
+
+        const onToken = (text) => {
+          streamingAnswerRef.current += text;
+          setStreamingAnswer(streamingAnswerRef.current);
+        };
+
+        if (isGuest) {
+          const historyPayload = messages.slice(-10).map((m) => ({
+            user_query: m.user_query,
+            bot_response: m.bot_response,
+          }));
+          const res = await api.streamGuestChat({
+            guest_id: guestId || null,
+            query,
+            history: historyPayload,
+            use_rag: useRag,
+            attached_doc_ids: attachedIds,
+            signal: controller.signal,
+            onMeta,
+            onToken,
+          });
+          if (controller.signal.aborted || !res) return;
+          const guestTurn = {
+            query_log_id: `guest-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            session_id: null,
+            user_query: query,
+            bot_response: res.answer,
+            mode: res.mode,
+            sources: res.sources || [],
+            latency: res.latency,
+            feedback: null,
+            created_at: new Date().toISOString(),
+          };
+          setMessages((prev) => [...prev, guestTurn]);
+          return;
+        }
+
+        const prevSessionId = activeSessionId;
+        const res = await api.streamChat({
+          session_id: activeSessionId,
+          query,
+          use_rag: useRag,
+          attached_doc_ids: attachedIds,
+          signal: controller.signal,
+          onMeta,
+          onToken,
+        });
+        if (controller.signal.aborted || !res) return;
+
+        const isNewSession =
+          prevSessionId === null || prevSessionId !== res.session_id;
+        setActiveSessionId(res.session_id);
+
+        const newTurn = {
+          query_log_id: res.query_log_id,
+          session_id: res.session_id,
+          user_query: query,
+          bot_response: res.answer,
+          mode: res.mode,
+          sources: res.sources,
+          latency: res.latency,
+          feedback: null,
+          created_at: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, newTurn]);
+
+        if (isNewSession || messages.length === 0) {
+          const updatedSessions = await api.listSessions();
+          setSessions(updatedSessions);
+        }
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        setChatError(err.message || "Failed to send message.");
+      } finally {
+        if (streamAbortRef.current === controller) {
+          streamAbortRef.current = null;
+          sendingRef.current = false;
+          streamingAnswerRef.current = "";
+          setStreamingAnswer("");
+          setStreamingMode(null);
+          setStreamingSources([]);
+          setPendingAttachedNames([]);
+          setPendingQuery("");
+          setSending(false);
+        }
+      }
+    },
+    [activeSessionId, isGuest, guestId, messages, useRag]
+  );
+
+  function handleSendMessage(query) {
+    // One-shot attachments: capture currently queued file(s) and clear immediately
+    const attachedIds = pendingDocs.map((d) => d.id);
+    const attachedNames = pendingDocs.map((d) => d.filename);
+    if (pendingDocs.length > 0) {
+      setPendingDocs([]);
+    }
+
+    if (sendingRef.current || sending) {
+      const queuedItem = {
+        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        query,
+        attachedIds,
+        attachedNames,
+      };
+      setQueuedMessages((prev) => [...prev, queuedItem]);
+      return;
+    }
+
+    runSendMessage({ query, attachedIds, attachedNames });
+  }
+
+  const handleRemoveQueuedMessage = useCallback((queuedId) => {
+    setQueuedMessages((prev) => prev.filter((item) => item.id !== queuedId));
+  }, []);
+
+  const handleRegenerateMessage = useCallback(
+    async (msg) => {
+      if (!msg?.user_query) return;
+      if (sendingRef.current || sending) {
+        showToast("Wait for the current reply to finish");
+        return;
+      }
+      if (!isGuest && typeof msg.query_log_id === "number") {
+        try {
+          await api.deleteMessage(msg.query_log_id);
+        } catch (err) {
+          setChatError(err.message || "Failed to regenerate response.");
+          return;
+        }
+      }
+      setMessages((prev) => prev.filter((m) => m.query_log_id !== msg.query_log_id));
+      runSendMessage({ query: msg.user_query, attachedIds: [], attachedNames: [] });
+    },
+    [isGuest, sending, runSendMessage, showToast]
+  );
+
+  const handleEditResendMessage = useCallback(
+    async (msg, newQuery) => {
+      const trimmed = (newQuery || "").trim();
+      if (!trimmed) return;
+      if (sendingRef.current || sending) {
+        showToast("Wait for the current reply to finish");
+        return;
+      }
+      if (!isGuest && typeof msg.query_log_id === "number") {
+        try {
+          await api.deleteMessage(msg.query_log_id);
+        } catch (err) {
+          setChatError(err.message || "Failed to edit message.");
+          return;
+        }
+      }
+      setMessages((prev) => prev.filter((m) => m.query_log_id !== msg.query_log_id));
+      runSendMessage({ query: trimmed, attachedIds: [], attachedNames: [] });
+    },
+    [isGuest, sending, runSendMessage, showToast]
+  );
+
+  useEffect(() => {
+    if (sending || sendingRef.current || chatError || queuedMessages.length === 0) {
+      return;
+    }
+    const [nextItem, ...rest] = queuedMessages;
+    setQueuedMessages(rest);
+    runSendMessage(nextItem);
+  }, [sending, queuedMessages, chatError, runSendMessage]);
 
   if (checkingAuth) {
     return (
@@ -247,10 +688,12 @@ export default function App() {
     );
   }
 
-  if (!user) {
+  if (!user && !isGuest) {
     return (
       <AuthForm
         onAuthenticated={(loggedInUser, isNewSignup) => {
+          setIsGuest(false);
+          setMessages([]);
           setUser(loggedInUser);
           refreshAvatar(loggedInUser);
           if (isNewSignup) {
@@ -258,11 +701,24 @@ export default function App() {
             setProfileOpen(true);
           }
         }}
+        onContinueAsGuest={() => {
+          setIsGuest(true);
+          setGuestId(createGuestId());
+          setGuestDocs([]);
+          setPendingDocs([]);
+          setGuestUploadedCount(0);
+          setPendingAttachedNames([]);
+          setGuestLimitModalOpen(false);
+          setMessages([]);
+          setChatError("");
+          setActiveTab("chat");
+          setFocusTrigger((n) => n + 1);
+        }}
       />
     );
   }
 
-  const ragActive = useRag && documents.length > 0;
+  const ragActive = useRag && pendingDocs.length > 0;
   const lastAssistantMode =
     messages.length > 0 ? messages[messages.length - 1].mode : null;
   const litMode = lastAssistantMode || (ragActive ? "rag" : "general");
@@ -332,45 +788,76 @@ export default function App() {
             <MessageSquareText size={15} />
             <span>Chat</span>
           </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "analytics" ? "active" : ""}`}
-            onClick={() => setActiveTab("analytics")}
-          >
-            <BarChart3 size={15} />
-            <span>Analytics &amp; Logs</span>
-          </button>
+          {!isGuest && (
+            <button
+              type="button"
+              className={`nav-tab ${activeTab === "analytics" ? "active" : ""}`}
+              onClick={() => setActiveTab("analytics")}
+            >
+              <BarChart3 size={15} />
+              <span>Analytics &amp; Logs</span>
+            </button>
+          )}
         </nav>
 
         <div className="topbar-right">
+          {messages.length > 0 && activeTab === "chat" && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={handleExportChat}
+              aria-label="Export chat"
+              title="Export chat as Markdown (.md)"
+            >
+              <Download size={17} />
+            </button>
+          )}
           <TranslateButton />
-          <button
-            type="button"
-            className="user-pill clickable"
-            title="Edit profile & personal details"
-            onClick={() => {
-              setIsNewSignupProfile(false);
-              setProfileOpen(true);
-            }}
-          >
-            {avatarUrl ? (
-              <img src={avatarUrl} alt="" className="user-avatar-img" />
-            ) : (
-              <span className="user-initial">
-                {(user.first_name?.trim() || user.username || user.email || "U")[0].toUpperCase()}
+          {isGuest ? (
+            <>
+              <span className="guest-badge" title="Temporary guest session — chats are not saved">
+                Guest
               </span>
-            )}
-            <span className="user-name">{user.first_name?.trim() || user.username}</span>
-          </button>
-          <button
-            type="button"
-            className="btn-ghost logout-btn"
-            onClick={handleLogout}
-            title="Log out"
-          >
-            <LogOut size={15} />
-            <span>Logout</span>
-          </button>
+              <button
+                type="button"
+                className="btn-primary btn-xs topbar-signin-btn"
+                onClick={handleExitGuestToSignIn}
+              >
+                <LogIn size={14} />
+                <span>Sign In</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="user-pill clickable"
+                title="Edit profile & personal details"
+                onClick={() => {
+                  setIsNewSignupProfile(false);
+                  setProfileOpen(true);
+                }}
+              >
+                {avatarUrl ? (
+                  <img src={avatarUrl} alt="" className="user-avatar-img" />
+                ) : (
+                  <span className="user-initial">
+                    {(user.first_name?.trim() || user.username || user.email || "U")[0].toUpperCase()}
+                  </span>
+                )}
+                <span className="user-name">{user.first_name?.trim() || user.username}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost logout-btn"
+                onClick={handleLogout}
+                title="Log out"
+              >
+                <LogOut size={15} />
+                <span>Logout</span>
+              </button>
+            </>
+          )}
         </div>
       </header>
 
@@ -383,13 +870,22 @@ export default function App() {
         )}
 
         <Sidebar
+          isGuest={isGuest}
+          onPromptSignIn={handleExitGuestToSignIn}
           sessions={sessions}
           activeSessionId={activeSessionId}
           onSelectSession={handleSelectSession}
           onNewChat={handleNewChat}
-          onDeleteSession={handleDeleteSession}
+          onRenameSession={handleRenameSession}
+          onDeleteSession={requestDeleteSession}
           documents={documents}
+          attachedCount={pendingDocs.length}
+          attachedDocIds={pendingDocs.map((d) => d.id)}
           onDocumentsChange={refreshDocuments}
+          onDocumentUploaded={handleSidebarDocUploaded}
+          onAttachDocument={handleSidebarDocUploaded}
+          onDetachDocument={handleDetachPendingDoc}
+          onDeleteDocument={requestDeleteDocument}
           useRag={useRag}
           onToggleRag={setUseRag}
           mobileOpen={mobileSidebarOpen}
@@ -397,21 +893,37 @@ export default function App() {
         />
 
         <main className="main-panel">
-          {activeTab === "chat" ? (
+          {activeTab === "chat" || isGuest ? (
             <ChatWindow
-              userName={user.first_name?.trim() || user.username}
+              isGuest={isGuest}
+              isGuestLimitReached={isGuest && guestUploadedCount >= MAX_GUEST_DOCS}
+              guestDocCount={guestUploadedCount}
+              onPromptSignIn={handleExitGuestToSignIn}
+              onGuestLimitReached={() => setGuestLimitModalOpen(true)}
+              userName={isGuest ? "Guest" : user.first_name?.trim() || user.username}
               messages={messages}
               loadingMessages={loadingMessages}
               sending={sending}
+              queuedMessages={queuedMessages}
+              onRemoveQueuedMessage={handleRemoveQueuedMessage}
               pendingQuery={pendingQuery}
+              pendingAttachedNames={pendingAttachedNames}
+              streamingAnswer={streamingAnswer}
+              streamingMode={streamingMode}
+              streamingSources={streamingSources}
               error={chatError}
               ragActive={ragActive}
-              documents={documents}
+              documents={pendingDocs}
               focusTrigger={focusTrigger}
-              isModalOpen={profileOpen}
+              isModalOpen={profileOpen || guestLimitModalOpen || Boolean(confirmDelete)}
               onSendMessage={handleSendMessage}
+              onStopGenerating={handleStopGenerating}
               onUploadDocument={handleUploadDocument}
-              onDeleteDocument={handleDeleteDocument}
+              onDeleteDocument={requestDeleteDocument}
+              onSubmitFeedback={handleSubmitFeedback}
+              onRegenerateMessage={handleRegenerateMessage}
+              onEditResendMessage={handleEditResendMessage}
+              onShowToast={showToast}
             />
           ) : (
             <AnalyticsDashboard />
@@ -419,7 +931,105 @@ export default function App() {
         </main>
       </div>
 
-      {profileOpen && (
+      {guestLimitModalOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Guest upload limit reached"
+        >
+          <div className="guest-warning-modal">
+            <div className="guest-warning-title">
+              <AlertTriangle size={18} />
+              <span>Sign In Required to Upload More</span>
+            </div>
+            <p className="guest-warning-body">
+              You have reached the guest limit of <strong>{MAX_GUEST_DOCS} temporary files</strong>.
+              Please sign in or create an account to upload more documents and save your
+              chats and files permanently.
+            </p>
+            <div className="guest-warning-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setGuestLimitModalOpen(false)}
+              >
+                Continue with Current Files
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleExitGuestToSignIn}
+              >
+                Sign In / Create Account
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDelete && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={confirmDelete.type === "session" ? "Confirm delete chat" : "Confirm delete document"}
+          onClick={() => {
+            if (!deletingConfirmed) setConfirmDelete(null);
+          }}
+        >
+          <div className="guest-warning-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="guest-warning-title">
+              <AlertTriangle size={18} />
+              <span>
+                {confirmDelete.type === "session" ? "Delete Chat?" : "Delete Document?"}
+              </span>
+            </div>
+            <p className="guest-warning-body">
+              Are you sure you want to delete <strong>&ldquo;{confirmDelete.label}&rdquo;</strong>?{" "}
+              {confirmDelete.type === "session"
+                ? "This conversation and all its messages will be permanently deleted and cannot be recovered."
+                : isGuest
+                ? "This temporary file will be removed from your guest session."
+                : "This file and its indexed chunks will be permanently deleted and cannot be recovered."}
+            </p>
+            <div className="guest-warning-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={deletingConfirmed}
+                onClick={() => setConfirmDelete(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={deletingConfirmed}
+                onClick={executeConfirmedDelete}
+              >
+                {deletingConfirmed ? (
+                  <>
+                    <Loader2 size={14} className="spin" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <span>Delete</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toastMsg && (
+        <div className="copy-toast" role="status" aria-live="polite">
+          <Check size={14} />
+          <span>{toastMsg}</span>
+        </div>
+      )}
+
+      {!isGuest && user && profileOpen && (
         <ProfileModal
           user={user}
           avatarUrl={avatarUrl}

@@ -16,6 +16,17 @@ A production-structured, 100% free, **fully local 5-layer RAG Chatbot** using Re
 
 ---
 
+## Key Features
+
+- **Guest Mode & Auth**: Try the chatbot immediately without signing in (zero DB persistence, up to 2 temporary RAM-only PDF/TXT files before prompting sign-in), or create an account with **email or mobile login**, JWT auth, editable profile (first/last name, username, DOB auto-slash + calendar, country-code phone rules, city autocomplete, private avatar), and safe account deletion.
+- **Fast Local Streaming (Ollama)**: Live SSE word-by-word streaming via `llama3.2` with a slim inline cursor, **Stop generating**, **Message queueing** (keep typing & press Enter while a reply is still streaming), `keep_alive: 30m`, and compact history trimming so greetings stay sub-second on CPU.
+- **Smart On-Demand RAG**: Upload PDF/TXT via `+`, Sidebar, or **Drag & Drop**. Attachments are **one-shot per prompt** (auto-clear from above the chat bar after sending) and saved in the **Knowledge Base** sidebar for one-click re-attaching or deletion. Local embeddings (`nomic-embed-text`) only run when needed.
+- **Profile Grounding & Privacy**: On-demand grounding against saved user profile facts (plainly replies *"I don't have that info yet."* for unknown details), live device date/time injection when asked, and lightweight regex **PII masking** for emails & 10-digit phone numbers in replies and logs.
+- **Modern Chat UX**: Clean WhatsApp-style monochrome UI, icon-only **Copy** (with toast), **Copy code** buttons on code blocks, **Regenerate**, **Edit & resend**, **Thumbs Up / Down** (green / red + feedback note on thumbs down), **Voice input** (Web Speech API), **Scroll-to-bottom** arrow, free scrolling during streaming, clickable new-tab links, **Google Translate**, **Export `.md`**, **Conversation search & rename**, dynamic starter prompts, and **confirm-delete dialogs** for chats & documents.
+- **Analytics & Logs**: Dedicated dashboard tracking query modes (`General | RAG`), latency breakdowns (`retrieval_ms`, `llm_ms`, `total_latency_ms`), token usage, and user feedback.
+
+---
+
 ## Architecture Diagram
 
 ```text
@@ -37,11 +48,11 @@ A production-structured, 100% free, **fully local 5-layer RAG Chatbot** using Re
 +----------------------------------+  +----------------------------------+
 |  Layer 3: RAG & Knowledge Base   |  |  Layer 4: LLM & Prompt Layer     |
 |  - pypdf ([Page N]) / UTF-8 TXT  |  |  - Local Ollama (/api/chat)      |
-|  - 800-char / 150-overlap chunks |  |  - Last 10 turns from query_logs |
+|  - 800-char / 150-overlap chunks |  |  - Last 4 trimmed turns + SSE    |
 |  - Ollama /api/embed             |  |  - Strict RAG vs General prompts |
-|    (nomic-embed-text, 40/batch)  |  |  - perf_counter() latency +      |
-|  - Per-user NumPy cosine index:  |  |    token usage telemetry         |
-|    storage/user_{id}/            |  |                                  |
+|    (nomic-embed-text, 40/batch)  |  |  - On-demand profile & clock ctx |
+|  - Per-user NumPy cosine index:  |  |  - Regex PII masking + latency   |
+|    storage/user_{id}/            |  |    & token usage telemetry       |
 |      chunks.json + vectors.npy   |  |                                  |
 +------------------+---------------+  +-----------------+----------------+
                    |                                    |

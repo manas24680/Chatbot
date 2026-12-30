@@ -92,19 +92,19 @@ def get_current_user(
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter keyed by user_id."""
+    """Thread-safe in-memory sliding-window rate limiter keyed by user_id or IP string."""
 
     def __init__(self, max_requests: int = 20, window_seconds: int = 60):
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self._lock = threading.Lock()
-        self._buckets: dict[int, deque[float]] = defaultdict(deque)
+        self._buckets: dict[int | str, deque[float]] = defaultdict(deque)
 
-    def check(self, user_id: int) -> None:
+    def check(self, key: int | str) -> None:
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
-            bucket = self._buckets[user_id]
+            bucket = self._buckets[key]
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             if len(bucket) >= self.max_requests:

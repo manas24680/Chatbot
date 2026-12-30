@@ -310,67 +310,25 @@ def has_indexed_vectors(user_id: int) -> bool:
         return bool(chunks) and vectors.size > 0
 
 
-def get_overview_chunks(
-    user_id: int,
-    doc_id: int | None = None,
-    max_chunks: int = 4,
-) -> list[dict[str, Any]]:
-    """Return evenly spaced chunks across a document for broad explain/summary prompts."""
-    lock = _get_user_lock(user_id)
-    with lock:
-        chunks, _vectors = _load_index_unlocked(user_id)
-        if not chunks:
-            return []
-        if doc_id is not None:
-            pool = [c for c in chunks if c.get("doc_id") == doc_id]
-            if not pool:
-                pool = list(chunks)
-        else:
-            pool = list(chunks)
-
-    if len(pool) <= max_chunks:
-        selected = pool
-    else:
-        # Evenly sample across start -> middle -> end of the document
-        step = (len(pool) - 1) / (max_chunks - 1)
-        indices = sorted({round(i * step) for i in range(max_chunks)})
-        selected = [pool[i] for i in indices]
-
-    results: list[dict[str, Any]] = []
-    for chunk in selected:
-        raw_text = str(chunk.get("text", ""))
-        excerpt = re.sub(r"^\[Page \d+\]\s*", "", raw_text)
-        if len(excerpt) > 320:
-            excerpt = excerpt[:317].rstrip() + "..."
-        results.append(
-            {
-                "document_name": str(chunk.get("filename", "Unknown")),
-                "page": int(chunk.get("page", 1)),
-                "score": 1.0,
-                "excerpt": excerpt,
-                "full_text": raw_text,
-            }
-        )
-    return results
-
-
-def search_similar(
-    user_id: int,
+def _cosine_search_arrays(
+    chunks_snapshot: list[dict[str, Any]],
+    vectors_snapshot: np.ndarray,
     query: str,
     top_k: int | None = None,
     min_score: float | None = None,
+    doc_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Embed query via Ollama and return top-k chunks passing cosine similarity threshold."""
+    """Run cosine similarity search against an in-memory (chunks, vectors) pair."""
+    if not chunks_snapshot or vectors_snapshot.size == 0:
+        return []
+    if doc_ids is not None:
+        keep = [i for i, c in enumerate(chunks_snapshot) if c.get("doc_id") in doc_ids]
+        if not keep:
+            return []
+        chunks_snapshot = [chunks_snapshot[i] for i in keep]
+        vectors_snapshot = vectors_snapshot[keep]
     k = top_k or settings.RAG_TOP_K
     threshold = min_score if min_score is not None else settings.RAG_MIN_SCORE
-
-    lock = _get_user_lock(user_id)
-    with lock:
-        chunks, vectors = _load_index_unlocked(user_id)
-        if not chunks or vectors.size == 0:
-            return []
-        chunks_snapshot = list(chunks)
-        vectors_snapshot = vectors.copy()
 
     query_vec_arr = embed_texts([query])
     if query_vec_arr.size == 0:
@@ -416,3 +374,81 @@ def search_similar(
         if len(results) >= k:
             break
     return results
+
+
+def sample_overview_from_chunks(
+    chunks: list[dict[str, Any]],
+    doc_id: int | None = None,
+    max_chunks: int = 4,
+) -> list[dict[str, Any]]:
+    """Evenly sample representative chunks from an in-memory chunk list."""
+    if not chunks:
+        return []
+    if doc_id is not None:
+        pool = [c for c in chunks if c.get("doc_id") == doc_id]
+        if not pool:
+            pool = list(chunks)
+    else:
+        pool = list(chunks)
+
+    if len(pool) <= max_chunks:
+        selected = pool
+    else:
+        step = (len(pool) - 1) / (max_chunks - 1)
+        indices = sorted({round(i * step) for i in range(max_chunks)})
+        selected = [pool[i] for i in indices]
+
+    results: list[dict[str, Any]] = []
+    for chunk in selected:
+        raw_text = str(chunk.get("text", ""))
+        excerpt = re.sub(r"^\[Page \d+\]\s*", "", raw_text)
+        if len(excerpt) > 320:
+            excerpt = excerpt[:317].rstrip() + "..."
+        results.append(
+            {
+                "document_name": str(chunk.get("filename", "Unknown")),
+                "page": int(chunk.get("page", 1)),
+                "score": 1.0,
+                "excerpt": excerpt,
+                "full_text": raw_text,
+            }
+        )
+    return results
+
+
+def get_overview_chunks(
+    user_id: int,
+    doc_id: int | None = None,
+    max_chunks: int = 4,
+) -> list[dict[str, Any]]:
+    """Return evenly spaced chunks across a persisted user document."""
+    lock = _get_user_lock(user_id)
+    with lock:
+        chunks, _vectors = _load_index_unlocked(user_id)
+    return sample_overview_from_chunks(chunks, doc_id=doc_id, max_chunks=max_chunks)
+
+
+def search_similar(
+    user_id: int,
+    query: str,
+    top_k: int | None = None,
+    min_score: float | None = None,
+    doc_ids: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Embed query via Ollama and return top-k chunks passing cosine similarity threshold."""
+    lock = _get_user_lock(user_id)
+    with lock:
+        chunks, vectors = _load_index_unlocked(user_id)
+        if not chunks or vectors.size == 0:
+            return []
+        chunks_snapshot = list(chunks)
+        vectors_snapshot = vectors.copy()
+
+    return _cosine_search_arrays(
+        chunks_snapshot,
+        vectors_snapshot,
+        query,
+        top_k=top_k,
+        min_score=min_score,
+        doc_ids=doc_ids,
+    )
