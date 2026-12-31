@@ -270,7 +270,13 @@ export default function Sidebar({
                           className="icon-btn danger-hover delete-mini"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onDeleteSession(session.id);
+                            const r = e.currentTarget.getBoundingClientRect();
+                            onDeleteSession(session.id, {
+                              top: r.top,
+                              right: r.right,
+                              bottom: r.bottom,
+                              left: r.left,
+                            });
                           }}
                           aria-label={`Delete session ${session.title}`}
                           title="Delete conversation"
@@ -400,11 +406,18 @@ export default function Sidebar({
                       type="button"
                       className="icon-btn danger-hover delete-mini"
                       disabled={isDeleting}
-                      onClick={async () => {
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        const r = e.currentTarget.getBoundingClientRect();
                         setDeletingDocId(doc.id);
                         setUploadError("");
                         try {
-                          await onDeleteDocument?.(doc.id);
+                          await onDeleteDocument?.(doc.id, {
+                            top: r.top,
+                            right: r.right,
+                            bottom: r.bottom,
+                            left: r.left,
+                          });
                         } catch (err) {
                           setUploadError(err.message || "Failed to delete document.");
                         } finally {

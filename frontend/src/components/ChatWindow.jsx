@@ -270,13 +270,35 @@ function CopyButton({ text, onCopied }) {
   );
 }
 
-function MessageActions({ msg, sending, onSubmitFeedback, onRegenerate, onCopied }) {
+function MessageActions({
+  msg,
+  sending,
+  onSubmitFeedback,
+  onRemoveFeedback,
+  onRegenerate,
+  onCopied,
+}) {
   const canRate = typeof msg.query_log_id === "number" && Boolean(onSubmitFeedback);
   const currentRating = msg.feedback?.rating ?? null;
   const [submitting, setSubmitting] = useState(false);
   const [showCommentBox, setShowCommentBox] = useState(false);
   const [comment, setComment] = useState(msg.feedback?.comment || "");
   const [feedbackError, setFeedbackError] = useState("");
+
+  async function removeRating() {
+    if (!canRate || !onRemoveFeedback || submitting) return;
+    setSubmitting(true);
+    setFeedbackError("");
+    try {
+      await onRemoveFeedback(msg.query_log_id);
+      setShowCommentBox(false);
+      setComment("");
+    } catch (err) {
+      setFeedbackError(err.message || "Failed to remove feedback.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   async function sendRating(rating, commentText = null) {
     if (!canRate || submitting) return;
@@ -323,10 +345,10 @@ function MessageActions({ msg, sending, onSubmitFeedback, onRegenerate, onCopied
             <button
               type="button"
               className={`msg-icon-btn ${currentRating === 1 ? "active-up" : ""}`}
-              onClick={() => sendRating(1, null)}
+              onClick={() => (currentRating === 1 ? removeRating() : sendRating(1, null))}
               disabled={submitting}
-              title="Helpful"
-              aria-label="Thumbs up"
+              title={currentRating === 1 ? "Remove thumbs up" : "Helpful"}
+              aria-label={currentRating === 1 ? "Remove thumbs up" : "Thumbs up"}
             >
               <ThumbsUp size={13} />
             </button>
@@ -334,13 +356,17 @@ function MessageActions({ msg, sending, onSubmitFeedback, onRegenerate, onCopied
               type="button"
               className={`msg-icon-btn ${currentRating === -1 ? "active-down" : ""}`}
               onClick={() => {
+                if (currentRating === -1) {
+                  removeRating();
+                  return;
+                }
                 setFeedbackError("");
                 setComment(msg.feedback?.comment || "");
                 setShowCommentBox(true);
               }}
               disabled={submitting}
-              title="Not helpful"
-              aria-label="Thumbs down"
+              title={currentRating === -1 ? "Remove thumbs down" : "Not helpful"}
+              aria-label={currentRating === -1 ? "Remove thumbs down" : "Thumbs down"}
             >
               <ThumbsDown size={13} />
             </button>
@@ -416,6 +442,7 @@ export default function ChatWindow({
   onUploadDocument,
   onDeleteDocument,
   onSubmitFeedback,
+  onRemoveFeedback,
   onRegenerateMessage,
   onEditResendMessage,
   onShowToast,
@@ -860,6 +887,7 @@ export default function ChatWindow({
                       msg={msg}
                       sending={sending}
                       onSubmitFeedback={onSubmitFeedback}
+                      onRemoveFeedback={onRemoveFeedback}
                       onRegenerate={onRegenerateMessage}
                       onCopied={() => onShowToast?.("Copied to clipboard")}
                     />

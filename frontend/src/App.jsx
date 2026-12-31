@@ -78,7 +78,13 @@ export default function App() {
   const streamAbortRef = useRef(null);
   const sendingRef = useRef(false);
   const streamingAnswerRef = useRef("");
-  const streamingMetaRef = useRef({ mode: "general", sources: [], session_id: null });
+  const streamingMetaRef = useRef({
+    mode: "general",
+    sources: [],
+    session_id: null,
+    attachedIds: [],
+    attachedNames: [],
+  });
 
   const showToast = useCallback((message) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -145,6 +151,13 @@ export default function App() {
     setGuestUploadedCount(0);
     setPendingAttachedNames([]);
     sendingRef.current = false;
+    streamingMetaRef.current = {
+      mode: "general",
+      sources: [],
+      session_id: null,
+      attachedIds: [],
+      attachedNames: [],
+    };
     setSending(false);
     setQueuedMessages([]);
     setPendingQuery("");
@@ -172,6 +185,13 @@ export default function App() {
     setStreamingAnswer("");
     setStreamingMode(null);
     setStreamingSources([]);
+    streamingMetaRef.current = {
+      mode: "general",
+      sources: [],
+      session_id: null,
+      attachedIds: [],
+      attachedNames: [],
+    };
     sendingRef.current = false;
     setSending(false);
     setQueuedMessages([]);
@@ -289,25 +309,27 @@ export default function App() {
   );
 
   const requestDeleteDocument = useCallback(
-    (docId) => {
+    (docId, anchorRect = null) => {
       const pool = isGuest ? [...pendingDocs, ...guestDocs] : [...pendingDocs, ...documents];
       const target = pool.find((d) => d.id === docId);
       setConfirmDelete({
         type: "document",
         id: docId,
         label: target?.filename || "this document",
+        anchorRect,
       });
     },
     [isGuest, pendingDocs, guestDocs, documents]
   );
 
   const requestDeleteSession = useCallback(
-    (sessionId) => {
+    (sessionId, anchorRect = null) => {
       const target = sessions.find((s) => s.id === sessionId);
       setConfirmDelete({
         type: "session",
         id: sessionId,
         label: target?.title || "this conversation",
+        anchorRect,
       });
     },
     [sessions]
@@ -390,6 +412,16 @@ export default function App() {
     }
   }
 
+  const handleRemoveFeedback = useCallback(async (queryLogId) => {
+    await api.deleteFeedback(queryLogId);
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.query_log_id === queryLogId ? { ...m, feedback: null } : m
+      )
+    );
+    showToast("Feedback removed");
+  }, [showToast]);
+
   const handleSubmitFeedback = useCallback(async (queryLogId, rating, comment = null) => {
     const saved = await api.submitFeedback({
       query_log_id: queryLogId,
@@ -460,6 +492,8 @@ export default function App() {
           bot_response: partial,
           mode: meta.mode || "general",
           sources: meta.sources || [],
+          attached_doc_ids: meta.attachedIds || [],
+          attached_doc_names: meta.attachedNames || [],
           latency: null,
           stopped: true,
           feedback: null,
@@ -468,6 +502,13 @@ export default function App() {
       ]);
     }
     streamingAnswerRef.current = "";
+    streamingMetaRef.current = {
+      mode: "general",
+      sources: [],
+      session_id: null,
+      attachedIds: [],
+      attachedNames: [],
+    };
     setStreamingAnswer("");
     setStreamingMode(null);
     setStreamingSources([]);
@@ -478,17 +519,26 @@ export default function App() {
   }
 
   const runSendMessage = useCallback(
-    async ({ query, attachedIds = [], attachedNames = [] }) => {
+    async ({
+      query,
+      attachedIds = [],
+      attachedNames = [],
+      historyMessages = null,
+      useRagOverride = null,
+    }) => {
       abortActiveStream();
       const controller = new AbortController();
       streamAbortRef.current = controller;
       sendingRef.current = true;
+      const effectiveUseRag = useRagOverride ?? useRag;
 
       streamingAnswerRef.current = "";
       streamingMetaRef.current = {
         mode: "general",
         sources: [],
         session_id: activeSessionId,
+        attachedIds,
+        attachedNames,
       };
       setPendingQuery(query);
       setPendingAttachedNames(attachedNames);
@@ -501,6 +551,7 @@ export default function App() {
       try {
         const onMeta = (meta) => {
           streamingMetaRef.current = {
+            ...streamingMetaRef.current,
             mode: meta.mode || "general",
             sources: meta.sources || [],
             session_id: meta.session_id ?? activeSessionId,
@@ -509,6 +560,19 @@ export default function App() {
           setStreamingSources(meta.sources || []);
           if (meta.session_id != null) {
             setActiveSessionId(meta.session_id);
+            if (!isGuest) {
+              setSessions((prev) => {
+                if (prev.some((s) => s.id === meta.session_id)) return prev;
+                return [
+                  {
+                    id: meta.session_id,
+                    title: query.slice(0, 50).trim() || "New Chat",
+                    created_at: new Date().toISOString(),
+                  },
+                  ...prev,
+                ];
+              });
+            }
           }
         };
 
@@ -518,7 +582,8 @@ export default function App() {
         };
 
         if (isGuest) {
-          const historyPayload = messages.slice(-10).map((m) => ({
+          const sourceMessages = historyMessages ?? messages;
+          const historyPayload = sourceMessages.slice(-10).map((m) => ({
             user_query: m.user_query,
             bot_response: m.bot_response,
           }));
@@ -526,7 +591,7 @@ export default function App() {
             guest_id: guestId || null,
             query,
             history: historyPayload,
-            use_rag: useRag,
+            use_rag: effectiveUseRag,
             attached_doc_ids: attachedIds,
             signal: controller.signal,
             onMeta,
@@ -540,6 +605,8 @@ export default function App() {
             bot_response: res.answer,
             mode: res.mode,
             sources: res.sources || [],
+            attached_doc_ids: attachedIds,
+            attached_doc_names: attachedNames,
             latency: res.latency,
             feedback: null,
             created_at: new Date().toISOString(),
@@ -552,7 +619,7 @@ export default function App() {
         const res = await api.streamChat({
           session_id: activeSessionId,
           query,
-          use_rag: useRag,
+          use_rag: effectiveUseRag,
           attached_doc_ids: attachedIds,
           signal: controller.signal,
           onMeta,
@@ -571,6 +638,8 @@ export default function App() {
           bot_response: res.answer,
           mode: res.mode,
           sources: res.sources,
+          attached_doc_ids: attachedIds,
+          attached_doc_names: attachedNames,
           latency: res.latency,
           feedback: null,
           created_at: new Date().toISOString(),
@@ -589,6 +658,13 @@ export default function App() {
           streamAbortRef.current = null;
           sendingRef.current = false;
           streamingAnswerRef.current = "";
+          streamingMetaRef.current = {
+            mode: "general",
+            sources: [],
+            session_id: null,
+            attachedIds: [],
+            attachedNames: [],
+          };
           setStreamingAnswer("");
           setStreamingMode(null);
           setStreamingSources([]);
@@ -627,6 +703,134 @@ export default function App() {
     setQueuedMessages((prev) => prev.filter((item) => item.id !== queuedId));
   }, []);
 
+  const getAvailableDocs = useCallback(() => {
+    const source = isGuest
+      ? [...guestDocs, ...pendingDocs]
+      : [...documents, ...pendingDocs];
+    const byId = new Map();
+    for (const doc of source) {
+      if (doc && doc.id != null && !byId.has(doc.id)) {
+        byId.set(doc.id, doc);
+      }
+    }
+    return Array.from(byId.values());
+  }, [isGuest, guestDocs, documents, pendingDocs]);
+
+  const resolveMessageAttachments = useCallback(
+    (msg) => {
+      if (!msg) {
+        return { attachedIds: [], attachedNames: [], missingNames: [] };
+      }
+
+      const availableDocs = getAvailableDocs();
+      const byId = new Map(availableDocs.map((d) => [d.id, d]));
+
+      const findDocByName = (name) => {
+        const target = (name || "").trim();
+        if (!target) return null;
+        const lower = target.toLowerCase();
+        const exact = availableDocs
+          .filter((d) => d.filename === target)
+          .sort((a, b) => Number(b.id) - Number(a.id));
+        if (exact.length > 0) return exact[0];
+
+        const ci = availableDocs
+          .filter((d) => (d.filename || "").toLowerCase() === lower)
+          .sort((a, b) => Number(b.id) - Number(a.id));
+        return ci.length > 0 ? ci[0] : null;
+      };
+
+      const recoverFromSources = (seenIds) => {
+        const ids = [];
+        const names = [];
+        const missing = [];
+        const seenNames = new Set();
+        for (const src of msg.sources || []) {
+          const name = (src?.document_name || "").trim();
+          if (!name || seenNames.has(name)) continue;
+          seenNames.add(name);
+          const matched = findDocByName(name);
+          if (matched) {
+            if (!seenIds.has(matched.id)) {
+              seenIds.add(matched.id);
+              ids.push(matched.id);
+              names.push(matched.filename);
+            }
+          } else {
+            missing.push(name);
+          }
+        }
+        return { ids, names, missing };
+      };
+
+      // In-session / stopped turn with recorded document IDs
+      if (Array.isArray(msg.attached_doc_ids)) {
+        const attachedIds = [];
+        const attachedNames = [];
+        const missingNames = [];
+        const seenIds = new Set();
+
+        msg.attached_doc_ids.forEach((rawId, idx) => {
+          const directDoc = byId.get(rawId);
+          if (directDoc) {
+            if (!seenIds.has(directDoc.id)) {
+              seenIds.add(directDoc.id);
+              attachedIds.push(directDoc.id);
+              attachedNames.push(directDoc.filename);
+            }
+          } else if (msg.attached_doc_names?.[idx]) {
+            missingNames.push(msg.attached_doc_names[idx]);
+          }
+        });
+
+        // If no explicit chips were attached yet the backend still ran RAG on sources, recover them
+        if (
+          attachedIds.length === 0 &&
+          msg.attached_doc_ids.length === 0 &&
+          msg.mode === "rag" &&
+          Array.isArray(msg.sources) &&
+          msg.sources.length > 0
+        ) {
+          const recovered = recoverFromSources(seenIds);
+          return {
+            attachedIds: recovered.ids,
+            attachedNames: recovered.names,
+            missingNames: recovered.missing,
+          };
+        }
+
+        return { attachedIds, attachedNames, missingNames };
+      }
+
+      // History turn loaded from SQL (no attached_doc_ids column stored in DB)
+      if (msg.mode === "rag" && Array.isArray(msg.sources) && msg.sources.length > 0) {
+        const recovered = recoverFromSources(new Set());
+        return {
+          attachedIds: recovered.ids,
+          attachedNames: recovered.names,
+          missingNames: recovered.missing,
+        };
+      }
+
+      return { attachedIds: [], attachedNames: [], missingNames: [] };
+    },
+    [getAvailableDocs]
+  );
+
+  const notifyMissingAttachments = useCallback(
+    (attachedIds, missingNames) => {
+      if (missingNames.length === 0) return;
+      if (attachedIds.length === 0) {
+        showToast(
+          `Original file${missingNames.length > 1 ? "s" : ""} removed — resending without attachment`
+        );
+      } else {
+        showToast(`Skipped removed file: ${missingNames.join(", ")}`);
+      }
+    },
+    [showToast]
+  );
+
   const handleRegenerateMessage = useCallback(
     async (msg) => {
       if (!msg?.user_query) return;
@@ -634,6 +838,7 @@ export default function App() {
         showToast("Wait for the current reply to finish");
         return;
       }
+      const { attachedIds, attachedNames, missingNames } = resolveMessageAttachments(msg);
       if (!isGuest && typeof msg.query_log_id === "number") {
         try {
           await api.deleteMessage(msg.query_log_id);
@@ -642,10 +847,26 @@ export default function App() {
           return;
         }
       }
-      setMessages((prev) => prev.filter((m) => m.query_log_id !== msg.query_log_id));
-      runSendMessage({ query: msg.user_query, attachedIds: [], attachedNames: [] });
+      notifyMissingAttachments(attachedIds, missingNames);
+      const remainingMessages = messages.filter((m) => m.query_log_id !== msg.query_log_id);
+      setMessages(remainingMessages);
+      runSendMessage({
+        query: msg.user_query,
+        attachedIds,
+        attachedNames,
+        historyMessages: remainingMessages,
+        useRagOverride: attachedIds.length > 0 ? true : null,
+      });
     },
-    [isGuest, sending, runSendMessage, showToast]
+    [
+      isGuest,
+      sending,
+      messages,
+      resolveMessageAttachments,
+      notifyMissingAttachments,
+      runSendMessage,
+      showToast,
+    ]
   );
 
   const handleEditResendMessage = useCallback(
@@ -656,6 +877,7 @@ export default function App() {
         showToast("Wait for the current reply to finish");
         return;
       }
+      const { attachedIds, attachedNames, missingNames } = resolveMessageAttachments(msg);
       if (!isGuest && typeof msg.query_log_id === "number") {
         try {
           await api.deleteMessage(msg.query_log_id);
@@ -664,10 +886,26 @@ export default function App() {
           return;
         }
       }
-      setMessages((prev) => prev.filter((m) => m.query_log_id !== msg.query_log_id));
-      runSendMessage({ query: trimmed, attachedIds: [], attachedNames: [] });
+      notifyMissingAttachments(attachedIds, missingNames);
+      const remainingMessages = messages.filter((m) => m.query_log_id !== msg.query_log_id);
+      setMessages(remainingMessages);
+      runSendMessage({
+        query: trimmed,
+        attachedIds,
+        attachedNames,
+        historyMessages: remainingMessages,
+        useRagOverride: attachedIds.length > 0 ? true : null,
+      });
     },
-    [isGuest, sending, runSendMessage, showToast]
+    [
+      isGuest,
+      sending,
+      messages,
+      resolveMessageAttachments,
+      notifyMissingAttachments,
+      runSendMessage,
+      showToast,
+    ]
   );
 
   useEffect(() => {
@@ -921,6 +1159,7 @@ export default function App() {
               onUploadDocument={handleUploadDocument}
               onDeleteDocument={requestDeleteDocument}
               onSubmitFeedback={handleSubmitFeedback}
+              onRemoveFeedback={handleRemoveFeedback}
               onRegenerateMessage={handleRegenerateMessage}
               onEditResendMessage={handleEditResendMessage}
               onShowToast={showToast}
@@ -968,59 +1207,123 @@ export default function App() {
         </div>
       )}
 
-      {confirmDelete && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={confirmDelete.type === "session" ? "Confirm delete chat" : "Confirm delete document"}
-          onClick={() => {
-            if (!deletingConfirmed) setConfirmDelete(null);
-          }}
-        >
-          <div className="guest-warning-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="guest-warning-title">
-              <AlertTriangle size={18} />
-              <span>
-                {confirmDelete.type === "session" ? "Delete Chat?" : "Delete Document?"}
-              </span>
+      {confirmDelete && (() => {
+        const rect = confirmDelete.anchorRect;
+        if (rect && typeof window !== "undefined") {
+          const popWidth = 216;
+          const popHeight = 104;
+          const fitsRight = rect.right + 8 + popWidth <= window.innerWidth - 10;
+          const left = fitsRight
+            ? rect.right + 8
+            : Math.max(10, Math.min(rect.right - popWidth, window.innerWidth - popWidth - 10));
+          const top = Math.max(
+            10,
+            Math.min(
+              fitsRight ? rect.top - 10 : rect.bottom + 6,
+              window.innerHeight - popHeight - 10
+            )
+          );
+          return (
+            <div
+              className="delete-popover-backdrop"
+              onClick={() => {
+                if (!deletingConfirmed) setConfirmDelete(null);
+              }}
+            >
+              <div
+                className="delete-popover"
+                role="dialog"
+                aria-modal="true"
+                aria-label={confirmDelete.type === "session" ? "Confirm delete chat" : "Confirm delete document"}
+                style={{ top: `${top}px`, left: `${left}px` }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="delete-popover-title">
+                  {confirmDelete.type === "session" ? "Delete chat?" : "Delete document?"}
+                </div>
+                <div className="delete-popover-name" title={confirmDelete.label}>
+                  {confirmDelete.label}
+                </div>
+                <div className="delete-popover-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    disabled={deletingConfirmed}
+                    onClick={() => setConfirmDelete(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger btn-compact"
+                    disabled={deletingConfirmed}
+                    onClick={executeConfirmedDelete}
+                  >
+                    {deletingConfirmed ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <span>Delete</span>
+                    )}
+                  </button>
+                </div>
+              </div>
             </div>
-            <p className="guest-warning-body">
-              Are you sure you want to delete <strong>&ldquo;{confirmDelete.label}&rdquo;</strong>?{" "}
-              {confirmDelete.type === "session"
-                ? "This conversation and all its messages will be permanently deleted and cannot be recovered."
-                : isGuest
-                ? "This temporary file will be removed from your guest session."
-                : "This file and its indexed chunks will be permanently deleted and cannot be recovered."}
-            </p>
-            <div className="guest-warning-actions">
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={deletingConfirmed}
-                onClick={() => setConfirmDelete(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn-danger"
-                disabled={deletingConfirmed}
-                onClick={executeConfirmedDelete}
-              >
-                {deletingConfirmed ? (
-                  <>
-                    <Loader2 size={14} className="spin" />
-                    <span>Deleting...</span>
-                  </>
-                ) : (
-                  <span>Delete</span>
-                )}
-              </button>
+          );
+        }
+        return (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={confirmDelete.type === "session" ? "Confirm delete chat" : "Confirm delete document"}
+            onClick={() => {
+              if (!deletingConfirmed) setConfirmDelete(null);
+            }}
+          >
+            <div className="guest-warning-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="guest-warning-title">
+                <AlertTriangle size={18} />
+                <span>
+                  {confirmDelete.type === "session" ? "Delete Chat?" : "Delete Document?"}
+                </span>
+              </div>
+              <p className="guest-warning-body">
+                Are you sure you want to delete <strong>&ldquo;{confirmDelete.label}&rdquo;</strong>?{" "}
+                {confirmDelete.type === "session"
+                  ? "This conversation and all its messages will be permanently deleted and cannot be recovered."
+                  : isGuest
+                    ? "This temporary file will be removed from your guest session."
+                    : "This file and its indexed chunks will be permanently deleted and cannot be recovered."}
+              </p>
+              <div className="guest-warning-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={deletingConfirmed}
+                  onClick={() => setConfirmDelete(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-danger"
+                  disabled={deletingConfirmed}
+                  onClick={executeConfirmedDelete}
+                >
+                  {deletingConfirmed ? (
+                    <>
+                      <Loader2 size={14} className="spin" />
+                      <span>Deleting...</span>
+                    </>
+                  ) : (
+                    <span>Delete</span>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {toastMsg && (
         <div className="copy-toast" role="status" aria-live="polite">

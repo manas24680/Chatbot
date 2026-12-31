@@ -28,9 +28,11 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
     OLLAMA_MODEL: str = "llama3.2"
     OLLAMA_EMBEDDING_MODEL: str = "nomic-embed-text"
-    OLLAMA_TIMEOUT_SECONDS: int = 120
+    OLLAMA_TIMEOUT_SECONDS: int = 180
     OLLAMA_KEEP_ALIVE: str = "30m"
     OLLAMA_NUM_CTX: int = 2048
+    OLLAMA_SUMMARY_NUM_CTX: int = 8192
+    ENABLE_VERIFY_PASS: bool = False
 
     # Auth & DB
     JWT_SECRET_KEY: str = ""
@@ -44,10 +46,14 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = 800
     CHUNK_OVERLAP: int = 150
     EMBEDDING_BATCH_SIZE: int = 40
-    RAG_TOP_K: int = 3
+    RAG_TOP_K: int = 6
     RAG_MIN_SCORE: float = 0.45
     CHAT_HISTORY_TURNS: int = 4
     RATE_LIMIT_PER_MINUTE: int = 20
+
+    # Whole-document summary budgets (24k chars ≈ 6k tokens, fits single-pass in num_ctx=8192)
+    OVERVIEW_MAX_SINGLE_PASS_CHARS: int = 24000
+    SUMMARY_BATCH_CHARS: int = 4500
 
     @property
     def ollama_base_url(self) -> str:

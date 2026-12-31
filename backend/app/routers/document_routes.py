@@ -16,11 +16,13 @@ from app.rag import (
     DocumentExtractionError,
     EmbeddingError,
     add_document_vectors,
+    build_parsed_document,
     chunk_pages,
     delete_document_vectors,
     delete_uploaded_file,
     embed_texts,
     extract_pages,
+    save_parsed_document,
     save_uploaded_file,
 )
 from app.schemas import DocumentOut
@@ -93,6 +95,9 @@ async def upload_document(
 
         vectors = embed_texts([c["text"] for c in chunks])
         add_document_vectors(current_user.id, chunks, vectors)
+        save_parsed_document(
+            current_user.id, doc.id, build_parsed_document(pages, filename)
+        )
         save_uploaded_file(current_user.id, doc.id, filename, file_bytes)
 
         doc.chunk_count = len(chunks)

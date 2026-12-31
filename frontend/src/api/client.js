@@ -360,6 +360,8 @@ export const api = {
       method: "POST",
       body: { query_log_id, rating, comment: comment || null },
     }),
+  deleteFeedback: (queryLogId) =>
+    apiRequest(`/api/feedback/${queryLogId}`, { method: "DELETE" }),
 
   // Analytics
   getAnalytics: () => apiRequest("/api/analytics"),

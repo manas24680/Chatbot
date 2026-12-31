@@ -2796,6 +2796,69 @@ iframe.skiptranslate {
   color: var(--text);
 }
 
+/* ---------- Anchored Delete Popover ---------- */
+.delete-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: transparent;
+}
+
+.delete-popover {
+  position: fixed;
+  width: 216px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 121;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  animation: deletePopIn 0.12s ease-out;
+}
+
+@keyframes deletePopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.delete-popover-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.delete-popover-name {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.delete-popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.btn-compact {
+  padding: 4px 10px !important;
+  font-size: 12px !important;
+  border-radius: 6px !important;
+  min-height: 26px;
+}
+
 /* ---------- Responsive ---------- */
 @media (max-width: 1024px) {
   .kpi-grid {
